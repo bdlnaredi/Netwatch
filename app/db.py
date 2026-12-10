@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS speedtests (
     ping REAL,
     error TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day TEXT PRIMARY KEY,
+    rx INTEGER DEFAULT 0,
+    tx INTEGER DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -131,6 +136,9 @@ DEFAULT_SETTINGS = {
     "alert_speed_below": "0",
     "speedtest_hours": "6",
     "initial_scan_done": "0",
+    "billing_day": "1",
+    "data_cap_gb": "0",
+    "upnp_location": "",
 }
 
 

@@ -17,7 +17,15 @@ A small app for your Unraid server that:
 
 NetWatch does **not** record which websites anyone visits. The blocker only keeps a daily count of how many requests it answered and how many it blocked.
 
-> Data used per device (MB/GB) is not available. The ZTE router from Netplus doesn't report it.
+- **Total data usage for the whole network**: today, this month (with your billing day), daily chart, monthly totals, live download/upload speed, and an optional monthly data limit with alerts at 80% and 100%.
+
+> Data used **per device** is not available. The router only reports the total for the whole network.
+
+## Data usage: turn on UPnP
+
+NetWatch reads the router's internet data counters through **UPnP** (no router password needed). On the ZTE router: log in at `192.168.1.1` → **Application → UPnP** (or **Network → UPnP**) → tick **Enable** → save. NetWatch finds it automatically within 5 minutes, or press **Try again** on the Internet page.
+
+Counting starts when NetWatch first connects to the router, so earlier usage isn't included.
 
 ## Install on Unraid
 

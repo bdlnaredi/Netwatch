@@ -48,10 +48,14 @@ def tables():
     for s in db.q("SELECT * FROM speedtests ORDER BY ts DESC"):
         speed.append([db.local_time(s["ts"]), s["down"], s["up"], s["ping"], s["error"]])
 
-    return {"Devices": devices, "Online time": online, "Internet outages": outages, "Speed tests": speed}
+    use = [["Date", "Downloaded (GB)", "Uploaded (GB)", "Total (GB)"]]
+    for u in db.q("SELECT * FROM usage_daily ORDER BY day DESC"):
+        use.append([u["day"], round(u["rx"] / 1e9, 3), round(u["tx"] / 1e9, 3), round((u["rx"] + u["tx"]) / 1e9, 3)])
+
+    return {"Devices": devices, "Data usage": use, "Online time": online, "Internet outages": outages, "Speed tests": speed}
 
 
-CSV_NAMES = {"devices": "Devices", "online-time": "Online time", "outages": "Internet outages",
+CSV_NAMES = {"devices": "Devices", "data-usage": "Data usage", "online-time": "Online time", "outages": "Internet outages",
              "speedtests": "Speed tests"}
 
 

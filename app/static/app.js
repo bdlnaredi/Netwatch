@@ -50,6 +50,13 @@ function hm(minutes) {
   const h = Math.floor(minutes / 60), m = minutes % 60;
   return h + " h" + (m ? " " + m + " min" : "");
 }
+function bytes(b) {
+  b = b || 0;
+  if (b >= 1e12) return (b / 1e12).toFixed(2) + " TB";
+  if (b >= 1e9) return (b / 1e9).toFixed(b >= 1e11 ? 0 : 1) + " GB";
+  if (b >= 1e6) return Math.round(b / 1e6) + " MB";
+  return Math.round(b / 1e3) + " KB";
+}
 function dur(sec) { return sec < 60 ? Math.round(sec) + " sec" : hm(sec / 60); }
 function when(ts) {
   return new Date(ts * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -171,6 +178,7 @@ async function renderDevices() {
       <div class="stat"><div class="v">${st.devices_online}</div><div class="l">Online now</div></div>
       <div class="stat"><div class="v">${st.devices_total}</div><div class="l">Devices seen</div></div>
       <div class="stat"><div class="v">${newCount}</div><div class="l">New / unconfirmed</div></div>
+      <a class="stat" href="#/health"><div class="v">${st.usage_today ? bytes(st.usage_today.rx + st.usage_today.tx) : "—"}</div><div class="l">Data used today</div></a>
       <a class="stat" href="#/health"><div class="v">${st.internet.online === false ? "Down" : st.internet.internet_ms != null ? Math.round(st.internet.internet_ms) + " ms" : "—"}</div><div class="l">Internet ${st.internet.online === false ? "" : "ping"}</div></a>
     </div>
     <div class="toolbar">
@@ -652,15 +660,51 @@ function lineChart(points, key, color, unit) {
     <div class="muted small">Peak ${Math.round(Math.max(...vals))} ${unit} · typical ${Math.round(vals.slice().sort((a, b) => a - b)[Math.floor(vals.length / 2)])} ${unit}</div>`;
 }
 
+function usagePanel(u) {
+  const st = u.state;
+  if (st.status !== "ok" && !u.days.some(d => d.rx || d.tx)) {
+    return `<div class="panel"><h2>Data usage</h2>
+      <div class="alert">${st.status === "searching" || st.status === "starting" ? "Looking for your router's data counters…" : esc(st.error || "Your router didn't answer.")}</div>
+      <p style="margin-top:0">NetWatch reads the total data used from your router through <b>UPnP</b>. To turn it on:</p>
+      <ol style="padding-left:20px">
+        <li>Open the router page (usually <span class="mono">192.168.1.1</span>) and log in.</li>
+        <li>Find <b>Application → UPnP</b> (on some models <b>Network → UPnP</b> or <b>Advanced → UPnP</b>).</li>
+        <li>Tick <b>Enable UPnP</b> and save. Then press the button below.</li>
+      </ol>
+      <button class="btn" id="u-retry">↻ Try again</button>
+      <p class="muted small">If your router has no UPnP option, Netplus may have hidden it. You can ask them to turn it on, or check your usage in the Netplus app / account page.</p></div>`;
+  }
+  const cyc = u.cycle, total = cyc.rx + cyc.tx, cap = u.cap_gb * 1e9;
+  const max = Math.max(1, ...u.days.map(d => d.rx + d.tx));
+  const avg = u.days.slice(0, -1).reduce((a, d) => a + d.rx + d.tx, 0) / Math.max(1, u.days.length - 1);
+  return `<div class="panel"><div class="row spread"><h2>Data usage — whole network</h2>
+      ${st.status === "ok" ? `<span class="muted small"><span class="dot on"></span>Live: ↓ ${st.rx_rate.toFixed(1)} Mbps · ↑ ${st.tx_rate.toFixed(1)} Mbps</span>` : `<span class="badge blk">${esc(st.error || "router not answering")}</span>`}</div>
+    <div class="stats" style="margin-top:6px">
+      <div class="stat flat"><div class="v">${bytes(u.today.rx + u.today.tx)}</div><div class="l">Today · ↓ ${bytes(u.today.rx)} ↑ ${bytes(u.today.tx)}</div></div>
+      <div class="stat flat"><div class="v">${bytes(total)}</div><div class="l">This month (since ${new Date(cyc.start + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })}) · ↓ ${bytes(cyc.rx)} ↑ ${bytes(cyc.tx)}</div>
+        ${cap ? `<div class="meter"><div style="width:${Math.min(100, total / cap * 100)}%"></div></div><div class="muted small" style="margin-top:4px">${Math.round(total / cap * 100)}% of ${u.cap_gb} GB limit</div>` : ""}</div>
+      <div class="stat flat"><div class="v">${bytes(avg)}</div><div class="l">Daily average (30 days)</div></div>
+    </div>
+    <div class="chart usage">${u.days.map((d, i) => `<div class="bar">
+      <div class="stack" style="height:${Math.max(0.5, (d.rx + d.tx) / max * 100)}%" data-tip="${new Date(d.day + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })}: ↓ ${bytes(d.rx)} ↑ ${bytes(d.tx)}">
+        <div class="seg up" style="flex:${d.tx}"></div><div class="seg" style="flex:${d.rx || (d.tx ? 0 : 1)}"></div></div>
+      <div class="lbl">${i % 5 === 4 || i === u.days.length - 1 ? (i === u.days.length - 1 ? "Today" : new Date(d.day + "T12:00").getDate()) : ""}</div></div>`).join("")}</div>
+    <div class="row muted small" style="margin-top:6px"><span class="key"></span> Download <span class="key up"></span> Upload
+      <span style="margin-left:auto">Counts everything that passes through the router. It can't be split by device.</span></div>
+    ${u.months.length > 1 ? `<table style="margin-top:12px"><tr><th>Month</th><th>Download</th><th>Upload</th><th>Total</th></tr>
+      ${u.months.map(m => `<tr><td>${new Date(m.month + "-15").toLocaleDateString([], { month: "long", year: "numeric" })}</td><td>${bytes(m.rx)}</td><td>${bytes(m.tx)}</td><td><b>${bytes(m.rx + m.tx)}</b></td></tr>`).join("")}</table>` : ""}
+  </div>`;
+}
+
 async function renderHealth() {
-  const h = await api("/health");
+  const [h, u] = await Promise.all([api("/health"), api("/usage")]);
   const s = h.state;
   const tests = h.speedtests.filter(t => !t.error);
   const last = tests[tests.length - 1];
   const maxSpeed = Math.max(10, ...tests.map(t => Math.max(t.down, t.up)));
   view.innerHTML = `
-    <h1>Internet health</h1>
-    <p class="sub">NetWatch checks your Netplus connection every minute and runs speed tests on a schedule.</p>
+    <h1>Internet</h1>
+    <p class="sub">Data used, connection checks every minute, and speed tests.</p>
     ${s.online === false ? `<div class="alert bad">❌ The internet is down since ${clock(s.since)}. ${s.router_ms != null ? "Your router is answering, so the problem is probably on Netplus's side." : "Your router isn't answering either — check it has power and the lights are normal."}</div>`
       : s.online ? `<div class="alert ok">✓ Internet is working${s.since ? " — up since " + when(s.since) : ""}.</div>` : `<div class="alert">Checking the connection…</div>`}
     <div class="stats">
@@ -669,6 +713,7 @@ async function renderHealth() {
       <div class="stat"><div class="v">${s.internet_ms != null ? Math.round(s.internet_ms) + " ms" : "—"}</div><div class="l">Ping to internet</div></div>
       <div class="stat"><div class="v">${s.router_ms != null ? s.router_ms.toFixed(1) + " ms" : "—"}</div><div class="l">Ping to router</div></div>
     </div>
+    ${usagePanel(u)}
     <div class="panel"><h2>Speed test</h2>
       ${speedGauge()}
       <h2 style="margin-top:22px">History</h2>
@@ -693,6 +738,7 @@ async function renderHealth() {
     $("#g-status").textContent = `Last test ${ago(last.ts)}`;
   }
   if (s.speedtest_running) startGaugePolling();
+  if ($("#u-retry")) $("#u-retry").onclick = async () => { await api("/usage/retry", { method: "POST" }); toast("Looking for the router… check back in a few seconds"); setTimeout(renderHealth, 6000); };
   $("#go").onclick = async () => {
     await api("/speedtest", { method: "POST" });
     setResults({ ping: null, down: null, up: null, phase: "ping" });
@@ -739,6 +785,14 @@ async function renderSettings() {
       </div>
       <div class="muted small">Phones go quiet to save battery, so 3–5 missed scans avoids them flickering offline. Speed tests use data — every 6 hours is a good balance.</div>
     </div>
+    <div class="panel"><h2>Data usage</h2>
+      <div class="two-f">
+        <div class="field"><label>Monthly data limit (GB, 0 = none)</label><input type="number" id="s-cap" min="0" value="${esc(s.data_cap_gb)}"></div>
+        <div class="field"><label>Billing month starts on day</label><input type="number" id="s-bill" min="1" max="28" value="${esc(s.billing_day)}"></div>
+        <div class="field"><label>Router UPnP address (leave empty = automatic)</label><input type="text" id="s-upnp" value="${esc(s.upnp_location)}" placeholder="http://192.168.1.1:…/….xml"></div>
+      </div>
+      <div class="muted small">You get an alert at 80% and 100% of the limit (if phone alerts are set up). Netplus plans are usually unlimited with a fair-use limit — enter that here if you have one.</div>
+    </div>
     <div class="panel"><h2>Blocker</h2>
       <div class="field"><label>Upstream DNS servers (comma separated)</label><input type="text" id="s-dns" value="${esc(s.upstream_dns)}">
         <div class="muted small" style="margin-top:4px">Allowed requests are passed to these. 1.1.1.1 is Cloudflare, 8.8.8.8 is Google.</div></div>
@@ -747,9 +801,9 @@ async function renderSettings() {
     <button class="btn primary" id="s-save">Save settings</button>
 
     <div class="panel" style="margin-top:20px"><h2>Download your data</h2>
-      <p class="muted" style="margin-top:0">Devices, daily online time (last 90 days), internet outages and speed tests.</p>
+      <p class="muted" style="margin-top:0">Devices, daily online time (last 90 days), data usage, internet outages and speed tests.</p>
       <div class="row"><a class="btn primary" href="/api/export.xlsx">⬇ Excel file (all sheets)</a>
-        <a class="btn" href="/api/export/devices.csv">Devices CSV</a><a class="btn" href="/api/export/online-time.csv">Online time CSV</a>
+        <a class="btn" href="/api/export/devices.csv">Devices CSV</a><a class="btn" href="/api/export/data-usage.csv">Data usage CSV</a><a class="btn" href="/api/export/online-time.csv">Online time CSV</a>
         <a class="btn" href="/api/export/outages.csv">Outages CSV</a><a class="btn" href="/api/export/speedtests.csv">Speed tests CSV</a></div>
     </div>
     <div class="panel"><h2>Install on your phone</h2>
@@ -771,7 +825,8 @@ async function renderSettings() {
   $("#s-save").onclick = async () => {
     const body = { scan_interval: $("#s-int").value, offline_after: $("#s-off").value, speedtest_hours: $("#s-sth").value,
       upstream_dns: $("#s-dns").value, telegram_token: $("#s-tgt").value.trim(), telegram_chat: $("#s-tgc").value.trim(),
-      ntfy_url: $("#s-ntfy").value.trim(), alert_speed_below: $("#s-slow").value || "0" };
+      ntfy_url: $("#s-ntfy").value.trim(), alert_speed_below: $("#s-slow").value || "0",
+      data_cap_gb: $("#s-cap").value || "0", billing_day: $("#s-bill").value || "1", upnp_location: $("#s-upnp").value.trim() };
     $$("[data-set]").forEach(c => body[c.dataset.set] = c.checked ? "1" : "0");
     try {
       const r = await api("/settings", { method: "PUT", body });

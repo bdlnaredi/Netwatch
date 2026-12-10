@@ -191,3 +191,12 @@ a.btn.primary { color: #fff; }
 .speedo-status { margin-top: 8px; min-height: 18px; }
 @media (max-width: 720px) { .go-btn { width: 110px; height: 110px; } .go-btn span { font-size: 26px; } .sr-v { font-size: 24px; } }
 @media (max-width: 720px) { .top nav { overflow-x: auto; scrollbar-width: none; } .top nav::-webkit-scrollbar { display: none; } .top nav a { white-space: nowrap; } }
+/* data usage chart */
+.chart.usage { gap: 3px; }
+.chart.usage .stack { width: 100%; max-width: 22px; display: flex; flex-direction: column; border-radius: 4px 4px 2px 2px; overflow: visible; position: relative; min-height: 2px; }
+.chart.usage .seg { background: var(--accent); min-height: 0; }
+.chart.usage .seg:first-child { border-radius: 4px 4px 0 0; }
+.chart.usage .seg:last-child { border-radius: 0 0 2px 2px; }
+.chart.usage .seg.up { background: var(--blue); }
+.chart.usage .bar:hover .stack::after { content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  background: #000; color: #fff; font-size: 12px; padding: 3px 7px; border-radius: 6px; white-space: nowrap; z-index: 2; }

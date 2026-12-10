@@ -21,6 +21,8 @@ def seed():
                                              "subnet": "192.168.1.0/24", "gateway": "192.168.1.1"})
     from . import blocker, health
     blocker.STATE.update(dns_running=True, bind="192.168.1.20:53")
+    from . import usage
+    usage.STATE.update(status="ok", router="192.168.1.1", rx_rate=23.6, tx_rate=2.1, last=now)
     health.STATE.update(online=True, since=now - 3 * 3600, internet_ms=18.4, router_ms=1.2, last_check=now)
     if db.q1("SELECT COUNT(*) c FROM devices")["c"]:
         return
@@ -55,6 +57,11 @@ def seed():
     db.x("UPDATE devices SET pause_until=? WHERE mac='fc:65:de:77:88:99'", (now + 1800,))
     db.x("INSERT INTO rules(action,domain,devices,days,enabled,created) VALUES('safesearch','safesearch',?,'0123456',1,?)",
          ('["group:%d"]' % gid, now))
+    for d in range(45):
+        day = time.strftime("%Y-%m-%d", time.localtime(now - d * 86400))
+        rx = int(random.uniform(8, 35) * 1e9) if d else int(9.4e9)
+        db.x("INSERT INTO usage_daily(day,rx,tx) VALUES(?,?,?)", (day, rx, int(rx * random.uniform(.08, .2))))
+    db.set_setting("data_cap_gb", "1000")
     for i in range(3):
         st = now - (i + 1) * 2.3 * 86400
         db.x("INSERT INTO outages(start,end) VALUES(?,?)", (st, st + random.randint(120, 3000)))

@@ -13,11 +13,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response as RawRespons
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import blocker, db, export, health, notify, scanner
+from . import blocker, db, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -97,6 +97,8 @@ def status():
         "internet": {k: health.STATE[k] for k in ("online", "since", "internet_ms", "router_ms")},
         "alerts_configured": notify.configured(),
         "password_required": bool(ADMIN_PASSWORD),
+        "usage_today": db.q1("SELECT rx, tx FROM usage_daily WHERE day=?", (db.today(),)),
+        "usage_status": usage.STATE["status"],
     }
 
 
@@ -448,7 +450,7 @@ def refresh():
 
 SETTING_KEYS = {"upstream_dns", "scan_interval", "offline_after", "dns_enabled", "telegram_token", "telegram_chat",
                 "ntfy_url", "alert_new_device", "alert_internet", "alert_offline", "alert_ip_conflict",
-                "alert_speed_below", "speedtest_hours"}
+                "alert_speed_below", "speedtest_hours", "billing_day", "data_cap_gb", "upnp_location"}
 
 
 @app.get("/api/settings")
@@ -472,6 +474,16 @@ def put_settings(body: dict):
                     raise ValueError
             except ValueError:
                 raise HTTPException(400, "Enter a number")
+        if k == "billing_day" and not (v.isdigit() and 1 <= int(v) <= 28):
+            raise HTTPException(400, "Billing day must be between 1 and 28")
+        if k == "data_cap_gb":
+            try:
+                if float(v or 0) < 0:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(400, "Data limit must be a number of GB (0 = no limit)")
+        if k == "upnp_location" and v and not v.startswith("http://"):
+            raise HTTPException(400, "The UPnP address must start with http://")
         if k == "ntfy_url" and v and not v.startswith(("http://", "https://")):
             raise HTTPException(400, "The ntfy link must start with https:// (e.g. https://ntfy.sh/my-topic)")
         db.set_setting(k, v)
@@ -520,6 +532,32 @@ def get_health():
         "chart": chart,
         "speedtests": list(reversed(db.q("SELECT * FROM speedtests ORDER BY ts DESC LIMIT 40"))),
     }
+
+
+@app.get("/api/usage")
+def get_usage():
+    days = []
+    for i in range(29, -1, -1):
+        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
+        r = db.q1("SELECT rx, tx FROM usage_daily WHERE day=?", (day,))
+        days.append({"day": day, "rx": r["rx"] if r else 0, "tx": r["tx"] if r else 0})
+    crx, ctx = usage.cycle_total()
+    months = db.q("SELECT substr(day,1,7) month, SUM(rx) rx, SUM(tx) tx FROM usage_daily "
+                  "GROUP BY month ORDER BY month DESC LIMIT 12")
+    return {
+        "state": usage.STATE,
+        "today": days[-1],
+        "cycle": {"start": usage.cycle_start(), "rx": crx, "tx": ctx},
+        "cap_gb": float(db.get_setting("data_cap_gb") or 0),
+        "days": days,
+        "months": months,
+    }
+
+
+@app.post("/api/usage/retry")
+def usage_retry():
+    usage.STATE["retry"] = True
+    return {"ok": True}
 
 
 @app.get("/api/speedtest/live")
@@ -588,3 +626,4 @@ def startup():
     scanner.start()
     blocker.start_dns()
     health.start()
+    usage.start()
