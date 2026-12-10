@@ -17,7 +17,7 @@ from . import blocker, db, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -450,12 +450,15 @@ def refresh():
 
 SETTING_KEYS = {"upstream_dns", "scan_interval", "offline_after", "dns_enabled", "telegram_token", "telegram_chat",
                 "ntfy_url", "alert_new_device", "alert_internet", "alert_offline", "alert_ip_conflict",
-                "alert_speed_below", "speedtest_hours", "billing_day", "data_cap_gb", "upnp_location"}
+                "alert_speed_below", "speedtest_hours", "billing_day", "data_cap_gb", "upnp_location",
+                "router_user", "router_password", "router_host", "router_poll_minutes"}
 
 
 @app.get("/api/settings")
 def get_settings():
-    return {k: db.get_setting(k) for k in SETTING_KEYS}
+    out = {k: db.get_setting(k) for k in SETTING_KEYS}
+    out["router_password_set"] = bool(out.pop("router_password"))
+    return out
 
 
 @app.put("/api/settings")
@@ -464,6 +467,10 @@ def put_settings(body: dict):
         if k not in SETTING_KEYS:
             continue
         v = str(v).strip()
+        if k == "router_password" and not v:
+            continue  # empty = keep the saved password
+        if k == "router_poll_minutes" and not (v.isdigit() and 1 <= int(v) <= 60):
+            raise HTTPException(400, "Router check interval must be 1–60 minutes")
         if k == "scan_interval" and not (v.isdigit() and 15 <= int(v) <= 3600):
             raise HTTPException(400, "Scan interval must be between 15 and 3600 seconds")
         if k == "offline_after" and not (v.isdigit() and 1 <= int(v) <= 30):
@@ -557,7 +564,40 @@ def get_usage():
 @app.post("/api/usage/retry")
 def usage_retry():
     usage.STATE["retry"] = True
+    usage.STATE["retry_router"] = True
     return {"ok": True}
+
+
+class RouterTest(BaseModel):
+    user: str | None = None
+    password: str | None = None
+    host: str | None = None
+
+
+@app.post("/api/usage/router-test")
+def router_test(body: RouterTest):
+    """Log in once with the given (or saved) details and report what was found. Returns no counter values."""
+    from . import zte
+    user = (body.user or db.get_setting("router_user") or "").strip()
+    pw = body.password or db.get_setting("router_password") or ""
+    host = (body.host or db.get_setting("router_host") or scanner.STATE.get("net", {}).get("gateway") or "").strip()
+    if not (user and pw and host):
+        raise HTTPException(400, "Enter the router username and password first")
+    report = {"router": host}
+    try:
+        method, counters = zte.read(host, user, pw, report)
+        report["result"] = {"wan": "Found the internet connection's own counters (exact).",
+                            "lan": f"Using LAN ports + Wi-Fi counters ({len(counters)} found) — a close estimate.",
+                            "none": "Logged in, but found no byte counters."}[method]
+        report["ok"] = method != "none"
+        report["counters"] = sorted(k.split("|", 1)[-1] for k in counters)
+    except zte.LockedError as e:
+        report.update(ok=False, result=str(e))
+    except zte.LoginError as e:
+        report.update(ok=False, result=str(e))
+    except Exception as e:
+        report.update(ok=False, result=f"Error: {e}")
+    return report
 
 
 @app.get("/api/speedtest/live")

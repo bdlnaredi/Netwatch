@@ -139,6 +139,10 @@ DEFAULT_SETTINGS = {
     "billing_day": "1",
     "data_cap_gb": "0",
     "upnp_location": "",
+    "router_user": "",
+    "router_password": "",
+    "router_host": "",
+    "router_poll_minutes": "5",
 }
 
 

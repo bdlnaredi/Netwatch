@@ -18,8 +18,8 @@ from . import db, notify, scanner
 log = logging.getLogger("netwatch.usage")
 
 SERVICE = "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1"
-STATE = {"status": "starting", "error": "", "router": "", "control_url": "",
-         "rx_rate": 0.0, "tx_rate": 0.0, "last": 0}
+STATE = {"status": "starting", "error": "", "router": "", "control_url": "", "method": "",
+         "rx_rate": 0.0, "tx_rate": 0.0, "last": 0, "counters": 0}
 WRAP = 2 ** 32
 
 
@@ -152,46 +152,106 @@ def check_cap():
                         f"{used:.1f} GB of your {cap_gb:.0f} GB monthly data used since {start}.")
 
 
+MAX_BPS = 2.5e9 / 8  # ignore impossible jumps (more than 2.5 Gbps)
+
+
+def _router_creds():
+    return (db.get_setting("router_user") or "").strip(), db.get_setting("router_password") or ""
+
+
+def _record(prev, cur, now, prev_t):
+    """Per-counter deltas -> totals. Returns (drx, dtx)."""
+    drx = dtx = 0
+    secs = max(now - prev_t, 1) if prev_t else None
+    for key, (rx, tx) in cur.items():
+        if key in prev:
+            a, b = delta(prev[key][0], rx), delta(prev[key][1], tx)
+            if secs and (a > MAX_BPS * secs or b > MAX_BPS * secs):
+                continue
+            drx += a
+            dtx += b
+    return drx, dtx
+
+
 def loop():
     time.sleep(10)
     url = stype = None
-    prev_rx = prev_tx = None
-    prev_t = None
+    prev, prev_t, prev_method = {}, None, None
     last_discover = 0
+    zte_wait_until = 0
+    zte_fail_creds = None
     while True:
-        if not url and (time.time() - last_discover > 300 or STATE.pop("retry", False)):
-            last_discover = time.time()
-            STATE.update(status="searching", error="")
+        now = time.time()
+        method, cur, interval = None, None, 15
+        # 1) UPnP (exact, no password)
+        if not url and (now - last_discover > 300 or STATE.pop("retry", False)):
+            last_discover = now
             try:
                 url, stype = discover()
             except Exception as e:
                 log.warning("UPnP discovery failed: %s", e)
             if url:
-                STATE.update(status="ok", control_url=url, error="")
+                STATE.update(control_url=url)
                 log.info("Reading data usage from %s", url)
-            else:
-                STATE.update(status="unavailable",
-                             error="Your router didn't answer. Turn on UPnP in the router settings, then wait 5 minutes.")
         if url:
             try:
-                rx = soap(url, stype, "GetTotalBytesReceived")
-                tx = soap(url, stype, "GetTotalBytesSent")
-                now = time.time()
-                drx, dtx = delta(prev_rx, rx), delta(prev_tx, tx)
-                if prev_t:
-                    secs = max(now - prev_t, 1)
-                    STATE.update(rx_rate=drx * 8 / secs / 1e6, tx_rate=dtx * 8 / secs / 1e6)
-                if drx or dtx:
-                    add_usage(drx, dtx, now)
-                prev_rx, prev_tx, prev_t = rx, tx, now
-                STATE.update(status="ok", last=now, error="")
-                check_cap()
+                cur = {"upnp": (soap(url, stype, "GetTotalBytesReceived"), soap(url, stype, "GetTotalBytesSent"))}
+                method = "upnp"
             except Exception as e:
-                STATE.update(status="error", error=f"Lost contact with the router's counters: {e}")
+                log.info("UPnP read failed: %s", e)
                 url = None
-                prev_rx = prev_tx = prev_t = None
-        for _ in range(15):
-            if STATE.get("retry") and not url:
+        # 2) Router login (ZTE), if UPnP isn't available and a password is set
+        user, pw = _router_creds()
+        if method is None and user and pw:
+            interval = max(60, int(float(db.get_setting("router_poll_minutes") or 5) * 60))
+            creds = (user, pw)
+            if creds == zte_fail_creds:
+                STATE.update(status="error", method="", error=STATE.get("error") or "Router login failed.")
+            elif now >= zte_wait_until or STATE.pop("retry_router", False):
+                from . import zte
+                gateway = db.get_setting("router_host") or scanner.STATE.get("net", {}).get("gateway")
+                try:
+                    m, cur = zte.read(gateway, user, pw)
+                    if m == "none":
+                        STATE.update(status="error", method="", error="Logged in to the router, but found no data counters. "
+                                     "Use 'Test router login' in Settings and send the report.")
+                        cur = None
+                        zte_wait_until = now + 1800
+                    else:
+                        method = f"zte_{m}"
+                except zte.LockedError as e:
+                    STATE.update(status="error", method="", error=str(e))
+                    zte_wait_until = now + 900
+                except zte.LoginError as e:
+                    STATE.update(status="error", method="", error=str(e))
+                    if "refused" in str(e).lower():
+                        zte_fail_creds = creds  # wrong password: stop until it's changed, to avoid a lockout
+                    else:
+                        zte_wait_until = now + 600
+                except Exception as e:
+                    log.exception("router read failed")
+                    STATE.update(status="error", method="", error=f"Reading the router failed: {e}")
+                    zte_wait_until = now + 600
+            else:
+                interval = max(5, int(zte_wait_until - now)) if zte_wait_until > now else interval
+        if method is None and not (user and pw) and not url:
+            STATE.update(status="unavailable", method="",
+                         error="Your router didn't answer UPnP. Turn on UPnP, or add your router login in Settings.")
+        if method:
+            if method != prev_method:
+                prev, prev_t = {}, None  # new source: start counting from here
+            drx, dtx = _record(prev, cur, now, prev_t)
+            if prev_t:
+                secs = max(now - prev_t, 1)
+                STATE.update(rx_rate=drx * 8 / secs / 1e6, tx_rate=dtx * 8 / secs / 1e6)
+            if drx or dtx:
+                add_usage(drx, dtx, now)
+            prev, prev_t, prev_method = cur, now, method
+            STATE.update(status="ok", method=method, last=now, error="", counters=len(cur))
+            check_cap()
+        # Sleep, but wake early for "Try again".
+        for _ in range(int(interval)):
+            if STATE.get("retry") or STATE.get("retry_router"):
                 break
             time.sleep(1)
 

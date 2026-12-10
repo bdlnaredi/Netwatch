@@ -665,20 +665,21 @@ function usagePanel(u) {
   if (st.status !== "ok" && !u.days.some(d => d.rx || d.tx)) {
     return `<div class="panel"><h2>Data usage</h2>
       <div class="alert">${st.status === "searching" || st.status === "starting" ? "Looking for your router's data counters…" : esc(st.error || "Your router didn't answer.")}</div>
-      <p style="margin-top:0">NetWatch reads the total data used from your router through <b>UPnP</b>. To turn it on:</p>
+      <p style="margin-top:0">NetWatch can get the total data used from your router in two ways:</p>
       <ol style="padding-left:20px">
-        <li>Open the router page (usually <span class="mono">192.168.1.1</span>) and log in.</li>
-        <li>Find <b>Application → UPnP</b> (on some models <b>Network → UPnP</b> or <b>Advanced → UPnP</b>).</li>
-        <li>Tick <b>Enable UPnP</b> and save. Then press the button below.</li>
+        <li><b>UPnP</b> (no password needed): on the router page find <b>Application → UPnP</b>, tick <b>Enable</b> and save.</li>
+        <li><b>Router login</b> (ZTE routers like the F670L): add the router's username and password in <a href="#/settings">Settings → Data usage</a> and press <b>Test router login</b>.</li>
       </ol>
-      <button class="btn" id="u-retry">↻ Try again</button>
-      <p class="muted small">If your router has no UPnP option, Netplus may have hidden it. You can ask them to turn it on, or check your usage in the Netplus app / account page.</p></div>`;
+      <button class="btn" id="u-retry">↻ Try again</button></div>`;
   }
   const cyc = u.cycle, total = cyc.rx + cyc.tx, cap = u.cap_gb * 1e9;
   const max = Math.max(1, ...u.days.map(d => d.rx + d.tx));
   const avg = u.days.slice(0, -1).reduce((a, d) => a + d.rx + d.tx, 0) / Math.max(1, u.days.length - 1);
-  return `<div class="panel"><div class="row spread"><h2>Data usage — whole network</h2>
-      ${st.status === "ok" ? `<span class="muted small"><span class="dot on"></span>Live: ↓ ${st.rx_rate.toFixed(1)} Mbps · ↑ ${st.tx_rate.toFixed(1)} Mbps</span>` : `<span class="badge blk">${esc(st.error || "router not answering")}</span>`}</div>
+  const METHOD = { upnp: "Read from the router (UPnP)", zte_wan: "Read from the router's internet counters",
+    zte_lan: "Estimate from the router's LAN ports + Wi‑Fi" };
+  const note = st.method === "zte_lan" ? `<div class="alert" style="margin:10px 0 0">≈ This is an <b>estimate</b>: your router doesn't show internet totals, so NetWatch adds up its LAN ports and Wi‑Fi networks. Traffic between a wired device and a Wi‑Fi device at home on the ground floor (e.g. Plex from Unraid to a phone on the ZTE Wi‑Fi) is counted as well, so the real internet usage can be a bit lower.</div>` : "";
+  return `<div class="panel"><div class="row spread"><h2>Data usage — whole network ${st.method === "zte_lan" ? '<span class="badge new">ESTIMATE</span>' : ""}</h2>
+      ${st.status === "ok" ? `<span class="muted small"><span class="dot on"></span>${st.method && st.method.startsWith("zte") ? "Average" : "Live"}: ↓ ${st.rx_rate.toFixed(1)} Mbps · ↑ ${st.tx_rate.toFixed(1)} Mbps</span>` : `<span class="badge blk">${esc(st.error || "router not answering")}</span>`}</div>
     <div class="stats" style="margin-top:6px">
       <div class="stat flat"><div class="v">${bytes(u.today.rx + u.today.tx)}</div><div class="l">Today · ↓ ${bytes(u.today.rx)} ↑ ${bytes(u.today.tx)}</div></div>
       <div class="stat flat"><div class="v">${bytes(total)}</div><div class="l">This month (since ${new Date(cyc.start + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })}) · ↓ ${bytes(cyc.rx)} ↑ ${bytes(cyc.tx)}</div>
@@ -690,7 +691,8 @@ function usagePanel(u) {
         <div class="seg up" style="flex:${d.tx}"></div><div class="seg" style="flex:${d.rx || (d.tx ? 0 : 1)}"></div></div>
       <div class="lbl">${i % 5 === 4 || i === u.days.length - 1 ? (i === u.days.length - 1 ? "Today" : new Date(d.day + "T12:00").getDate()) : ""}</div></div>`).join("")}</div>
     <div class="row muted small" style="margin-top:6px"><span class="key"></span> Download <span class="key up"></span> Upload
-      <span style="margin-left:auto">Counts everything that passes through the router. It can't be split by device.</span></div>
+      <span style="margin-left:auto">${esc(METHOD[st.method] || "")}${st.last ? " · updated " + ago(st.last) : ""} · whole network, not per device</span></div>
+    ${note}
     ${u.months.length > 1 ? `<table style="margin-top:12px"><tr><th>Month</th><th>Download</th><th>Upload</th><th>Total</th></tr>
       ${u.months.map(m => `<tr><td>${new Date(m.month + "-15").toLocaleDateString([], { month: "long", year: "numeric" })}</td><td>${bytes(m.rx)}</td><td>${bytes(m.tx)}</td><td><b>${bytes(m.rx + m.tx)}</b></td></tr>`).join("")}</table>` : ""}
   </div>`;
@@ -789,8 +791,18 @@ async function renderSettings() {
       <div class="two-f">
         <div class="field"><label>Monthly data limit (GB, 0 = none)</label><input type="number" id="s-cap" min="0" value="${esc(s.data_cap_gb)}"></div>
         <div class="field"><label>Billing month starts on day</label><input type="number" id="s-bill" min="1" max="28" value="${esc(s.billing_day)}"></div>
-        <div class="field"><label>Router UPnP address (leave empty = automatic)</label><input type="text" id="s-upnp" value="${esc(s.upnp_location)}" placeholder="http://192.168.1.1:…/….xml"></div>
+        <div class="field"><label>Router UPnP address (leave empty = automatic)</label><input type="text" id="s-upnp" value="${esc(s.upnp_location)}" placeholder="http://192.168.0.1:…/….xml"></div>
       </div>
+      <h3 class="sub-h">Router login <span class="muted small">— used when UPnP isn't available (ZTE F670L and similar)</span></h3>
+      <div class="two-f">
+        <div class="field"><label>Router username</label><input type="text" id="s-ruser" value="${esc(s.router_user)}" placeholder="e.g. user or admin" autocomplete="off"></div>
+        <div class="field"><label>Router password</label><input type="password" id="s-rpass" value="" placeholder="${s.router_password_set ? "•••••• saved — type to change" : "Router web page password"}" autocomplete="new-password"></div>
+        <div class="field"><label>Router address (empty = automatic)</label><input type="text" id="s-rhost" value="${esc(s.router_host)}" placeholder="${esc((st.net && st.net.gateway) || "192.168.0.1")}"></div>
+        <div class="field"><label>Check every (minutes)</label><input type="number" id="s-rpoll" min="1" max="60" value="${esc(s.router_poll_minutes)}"></div>
+      </div>
+      <div class="row"><button class="btn" id="s-rtest">🔌 Test router login</button><span class="muted small">Uses the details typed above (you don't need to save first).</span></div>
+      <div id="s-rout" style="margin-top:10px"></div>
+      <div class="muted small">Same login you use at the router's web page. Many ZTE routers allow only one person logged in at a time, so NetWatch logs in briefly every few minutes and logs out again — if the router page in your browser logs you out, that's why. A longer interval avoids it.</div>
       <div class="muted small">You get an alert at 80% and 100% of the limit (if phone alerts are set up). Netplus plans are usually unlimited with a fair-use limit — enter that here if you have one.</div>
     </div>
     <div class="panel"><h2>Blocker</h2>
@@ -826,13 +838,31 @@ async function renderSettings() {
     const body = { scan_interval: $("#s-int").value, offline_after: $("#s-off").value, speedtest_hours: $("#s-sth").value,
       upstream_dns: $("#s-dns").value, telegram_token: $("#s-tgt").value.trim(), telegram_chat: $("#s-tgc").value.trim(),
       ntfy_url: $("#s-ntfy").value.trim(), alert_speed_below: $("#s-slow").value || "0",
-      data_cap_gb: $("#s-cap").value || "0", billing_day: $("#s-bill").value || "1", upnp_location: $("#s-upnp").value.trim() };
+      data_cap_gb: $("#s-cap").value || "0", billing_day: $("#s-bill").value || "1", upnp_location: $("#s-upnp").value.trim(),
+      router_user: $("#s-ruser").value.trim(), router_password: $("#s-rpass").value, router_host: $("#s-rhost").value.trim(),
+      router_poll_minutes: $("#s-rpoll").value || "5" };
     $$("[data-set]").forEach(c => body[c.dataset.set] = c.checked ? "1" : "0");
     try {
       const r = await api("/settings", { method: "PUT", body });
       toast("Saved. " + (s.dns_enabled !== body.dns_enabled ? r.note : ""));
+      if (body.router_password) { $("#s-rpass").value = ""; $("#s-rpass").placeholder = "•••••• saved — type to change"; }
+      if (body.router_user) api("/usage/retry", { method: "POST" }).catch(() => {});
       Object.assign(s, body);
     } catch (e) { toast(e.message); }
+  };
+  $("#s-rtest").onclick = async () => {
+    const out = $("#s-rout");
+    out.innerHTML = `<div class="alert">Logging in to the router… (takes up to 30 seconds)</div>`;
+    try {
+      const r = await api("/usage/router-test", { method: "POST", body: { user: $("#s-ruser").value.trim(),
+        password: $("#s-rpass").value || null, host: $("#s-rhost").value.trim() || null } });
+      const report = JSON.stringify(r, null, 1);
+      out.innerHTML = `<div class="alert ${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✕"} ${esc(r.result)}
+        ${r.ok ? "<br>Press <b>Save settings</b> to start tracking." : ""}</div>
+        <details class="small"><summary>Technical report (send this to me if something looks wrong)</summary>
+        <pre class="report">${esc(report)}</pre><button class="btn small" id="s-rcopy">Copy report</button></details>`;
+      $("#s-rcopy").onclick = () => { navigator.clipboard?.writeText(report); toast("Report copied"); };
+    } catch (e) { out.innerHTML = `<div class="alert bad">✕ ${esc(e.message)}</div>`; }
   };
   $("#s-test").onclick = async () => {
     try { const r = await api("/notify/test", { method: "POST" }); toast("Sent to " + r.sent.join(" and ")); }

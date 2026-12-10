@@ -27,6 +27,15 @@ NetWatch reads the router's internet data counters through **UPnP** (no router p
 
 Counting starts when NetWatch first connects to the router, so earlier usage isn't included.
 
+### No UPnP? Use the router login (ZTE F670L and similar)
+
+In **Settings → Data usage → Router login**, enter the username and password you use on the router's web page and press **Test router login**, then **Save settings**. NetWatch logs in every few minutes (default 5), reads the counters and logs out again.
+
+- If the firmware shows the internet connection's own byte counters, NetWatch uses them (exact).
+- Otherwise it adds up the router's LAN ports and Wi‑Fi networks (**Local Network → Status**). This is a close **estimate**: traffic between a wired device and a Wi‑Fi device on the ZTE (e.g. Plex from Unraid to a phone on the ZTE's Wi‑Fi) is counted too.
+- Many ZTE routers allow only one login at a time, so your browser session on the router page may be logged out when NetWatch checks. Use a longer interval if that bothers you.
+- After a wrong password NetWatch stops trying until you change it, so the router doesn't lock you out.
+
 ## Install on Unraid
 
 ### Option A: template (Community Apps style)
