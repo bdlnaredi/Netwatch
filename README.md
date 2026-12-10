@@ -6,6 +6,7 @@ A small app for your Unraid server that:
 - **Tracks when each device is online**: time online today, a 14-day chart, a 30-day total and recent sessions.
 - **Blocks websites**: for every device, a group or chosen devices, always or on a schedule (e.g. block Instagram on the kids' tablet from 22:00 to 06:00, or turn off the whole internet at bedtime). Ready-made lists for ads and trackers, adult sites, gambling, social media, malware and scams.
 - **Blocklist catalog**: 40+ well-known lists (StevenBlack, HaGeZi, OISD, AdGuard, Block List Project, Phishing Army, Perflyst and more) with one-click **Add**, links to each list's website and file, and a searchable **View sites** for every list.
+- **Sites page**: check any site to see if it's blocked or allowed right now and why (which rule or list), search every site on your switched-on lists, and allow or block a site in one click. It shows your settings only — no history of visited sites is kept.
 - **Pause the internet** on one device or a whole group for 15 minutes to "until I resume".
 - **Daily time limits**: e.g. 3 hours a day for the kids' tablet; after that its internet stops until midnight. (Counts time connected to Wi‑Fi, not screen time.)
 - **Groups** like "Kids" or "Guests" to pause, limit and set rules for several devices at once.

@@ -101,7 +101,7 @@ class Blocker:
     def __init__(self):
         self.lock = threading.RLock()
         self.rules = []
-        self.lists = []  # (devices, set_of_domains)
+        self.lists = []  # (devices, set_of_domains, name, id)
         self.ip_mac = {}
         self.dev = {}     # mac -> {group_id, pause_until, limit_minutes, today}
         self.groups = {}  # id -> {pause_until, limit_minutes}
@@ -117,7 +117,7 @@ class Blocker:
             path = os.path.join(LIST_DIR, f"{l['id']}.txt")
             if os.path.exists(path):
                 with open(path, encoding="utf-8", errors="ignore") as f:
-                    lists.append((db.parse_devices(l["devices"]), set(f.read().split())))
+                    lists.append((db.parse_devices(l["devices"]), set(f.read().split()), l["name"], l["id"]))
         with self.lock:
             self.rules, self.lists = rules, lists
         self.refresh_devices()
@@ -192,10 +192,56 @@ class Blocker:
             if r["action"] == "block" and self.applies(r["devices"], mac) and in_window(r, now) \
                     and (r["domain"] == "*" or r["domain"] in suffixes):
                 return True
-        for devices, domains in lists:
+        for devices, domains, _name, _id in lists:
             if self.applies(devices, mac) and not suffixes.isdisjoint(domains):
                 return True
         return False
+
+    def explain(self, qname, mac=None, now=None):
+        """Why a site is blocked or allowed. mac=None means 'a device with no special rules'."""
+        name = qname.lower().rstrip(".")
+        labels = name.split(".")
+        suffixes = {".".join(labels[i:]) for i in range(len(labels))}
+        now = now or time.time()
+        reason = self.device_block_reason(mac, now) if mac else None
+        if reason == "paused":
+            return {"blocked": True, "reason": "This device's internet is paused", "kind": "paused"}
+        if reason == "limit":
+            return {"blocked": True, "reason": "This device has used up today's time limit", "kind": "limit"}
+        with self.lock:
+            rules, lists = self.rules, self.lists
+        everyone = mac is None
+        for r in rules:
+            if r["action"] == "allow" and (r["domain"] in suffixes) and in_window(r, now) \
+                    and (self.applies(r["devices"], mac) or (everyone and r["devices"] == "*")):
+                return {"blocked": False, "reason": f"Allowed by your rule for {r['domain']}", "kind": "allow_rule", "rule_id": r["id"]}
+        for r in rules:
+            if r["action"] == "block" and (r["domain"] == "*" or r["domain"] in suffixes) and in_window(r, now) \
+                    and (self.applies(r["devices"], mac) or (everyone and r["devices"] == "*")):
+                what = "the whole internet" if r["domain"] == "*" else r["domain"]
+                return {"blocked": True, "reason": f"Blocked by your rule for {what}", "kind": "block_rule", "rule_id": r["id"]}
+        hits = []
+        for devices, domains, lname, lid in lists:
+            if (self.applies(devices, mac) or (everyone and devices == "*")):
+                m = suffixes & domains
+                if m:
+                    hits.append({"list": lname, "list_id": lid, "entry": sorted(m, key=len)[0]})
+        if hits:
+            return {"blocked": True, "reason": "On block list: " + ", ".join(h["list"] for h in hits), "kind": "list", "lists": hits}
+        return {"blocked": False, "reason": "Not on any of your block lists or rules", "kind": "none"}
+
+    def search_lists(self, q, offset=0, limit=100):
+        """Search the sites on all switched-on lists. Returns (total_matches, items)."""
+        q = q.strip().lower()
+        with self.lock:
+            lists = self.lists
+        found = {}
+        for devices, domains, lname, lid in lists:
+            for d in domains:
+                if q in d:
+                    found.setdefault(d, []).append(lname)
+        keys = sorted(found, key=lambda d: (not d.startswith(q), len(d), d))
+        return len(keys), [{"domain": d, "lists": found[d]} for d in keys[offset:offset + limit]]
 
     def safesearch(self, qname, client_ip):
         name = qname.lower().rstrip(".")

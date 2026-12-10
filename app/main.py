@@ -19,7 +19,7 @@ from . import blocker, catalog, db, dhcp, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.5.2"
+VERSION = "1.6.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -398,10 +398,37 @@ class CheckIn(BaseModel):
 
 @app.post("/api/rules/check")
 def check(body: CheckIn):
-    """Would this site be blocked for this device right now?"""
-    dev = db.q1("SELECT ip FROM devices WHERE mac=?", ((body.mac or "").lower(),)) if body.mac else None
-    ip = dev["ip"] if dev else "0.0.0.0"
-    return {"blocked": blocker.BLOCKER.is_blocked(blocker.clean_domain(body.domain), ip)}
+    """Would this site be blocked for this device right now, and why?"""
+    domain = blocker.clean_domain(body.domain)
+    if not domain or not blocker.valid_domain(domain):
+        raise HTTPException(400, "Type a website like youtube.com")
+    blocker.BLOCKER.refresh_devices()
+    out = blocker.BLOCKER.explain(domain, (body.mac or "").lower() or None)
+    out["domain"] = domain
+    return out
+
+
+@app.get("/api/sites")
+def sites(kind: str = "blocked", q: str = "", offset: int = 0, limit: int = 100):
+    """Blocked / allowed sites from your rules and switched-on lists (your settings, not a history)."""
+    rules = db.q("SELECT * FROM rules ORDER BY domain")
+    for r in rules:
+        r["devices"] = db.parse_devices(r["devices"])
+        r["active_now"] = bool(r["enabled"]) and blocker.in_window(r)
+    needle = q.strip().lower()
+    if kind == "allowed":
+        items = [r for r in rules if r["action"] == "allow" and needle in r["domain"]]
+        return {"rules": items, "total": len(items)}
+    custom = [r for r in rules if r["action"] == "block" and (not needle or needle in r["domain"] or (r["domain"] == "*" and "internet".startswith(needle)))]
+    total = 0
+    items = []
+    if needle and len(needle) >= 2:
+        total, items = blocker.BLOCKER.search_lists(needle, offset, max(1, min(limit, 500)))
+    lists = db.q("SELECT id, name, count, enabled, devices FROM lists WHERE enabled=1 ORDER BY name")
+    for l in lists:
+        l["devices"] = db.parse_devices(l["devices"])
+    return {"rules": custom, "lists": lists, "list_total": sum(l["count"] for l in lists),
+            "matches": total, "items": items}
 
 
 # ------------------------------------------------------------------- lists

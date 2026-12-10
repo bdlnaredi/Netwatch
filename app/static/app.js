@@ -399,7 +399,7 @@ function rulesTable(rules) {
       return `<tr>
       <td><span class="badge ${cls}" style="margin:0 6px 0 0">${label}</span><b>${what}</b>${r.note ? `<div class="muted small">${esc(r.note)}</div>` : ""}</td>
       <td class="hide-sm">${forText(r.devices)}</td>
-      <td>${scheduleText(r)}${r.active_now ? ' <span class="badge blk">active</span>' : ""}</td>
+      <td>${scheduleText(r)}${r.active_now ? ` <span class="badge ${r.action === "block" ? "blk" : "alw"}">active</span>` : ""}</td>
       <td><label class="switch"><input type="checkbox" data-toggle="${r.id}" ${r.enabled ? "checked" : ""}><span></span></label></td>
       <td style="white-space:nowrap"><button class="btn small" data-edit="${r.id}">Edit</button>
         <button class="btn small danger" data-del="${r.id}">✕</button></td></tr>`; }).join("")}</table>`;
@@ -562,8 +562,11 @@ async function renderBlocker() {
     };
   });
   $("#t-go").onclick = async () => {
-    const r = await api("/rules/check", { method: "POST", body: { domain: $("#t-domain").value, mac: $("#t-dev").value || null } });
-    $("#t-out").innerHTML = r.blocked ? `<span class="badge blk" style="margin:0">BLOCKED</span> right now` : `<span class="badge alw" style="margin:0">ALLOWED</span> right now`;
+    let r;
+    try { r = await api("/rules/check", { method: "POST", body: { domain: $("#t-domain").value, mac: $("#t-dev").value || null } }); }
+    catch (e) { $("#t-out").textContent = e.message; return; }
+    $("#t-out").innerHTML = (r.blocked ? `<span class="badge blk" style="margin:0">BLOCKED</span>` : `<span class="badge alw" style="margin:0">ALLOWED</span>`)
+      + ` right now — ${esc(r.reason)}. <a href="#/sites">More on the Sites page</a>`;
   };
 }
 
@@ -664,6 +667,102 @@ function startGaugePolling() {
       else { $("#g-status").textContent = "Done."; setTimeout(renderHealth, 1500); }
     }
   }, 300);
+}
+
+// ------------------------------------------------------------ sites page
+let sitesTab = "blocked";
+async function renderSites() {
+  await loadBasics();
+  view.innerHTML = `
+    <h1>Blocked & allowed sites</h1>
+    <p class="sub">Which websites your rules and block lists block or allow. This shows your settings — NetWatch doesn't keep a history of the sites anyone visits.</p>
+    <div class="panel"><h2>Check a site</h2>
+      <div class="row"><input type="text" id="c-domain" placeholder="e.g. instagram.com" class="grow">
+        <select id="c-dev"><option value="">Any device (no device rules)</option>${devicesCache.filter(d => d.kind !== "router" && d.kind !== "server").map(d => `<option value="${esc(d.mac)}">${ICONS[d.kind] || ""} ${esc(d.display_name)}</option>`).join("")}</select>
+        <button class="btn primary" id="c-go">Check</button></div>
+      <div id="c-out" style="margin-top:12px"></div></div>
+    <div class="chips" id="s-tabs" style="margin-bottom:14px">
+      <button class="chip ${sitesTab === "blocked" ? "on" : ""}" data-t="blocked">⛔ Blocked</button>
+      <button class="chip ${sitesTab === "allowed" ? "on" : ""}" data-t="allowed">✅ Allowed</button></div>
+    <div id="s-body"><div class="loading">Loading…</div></div>`;
+  $("#s-tabs").onclick = e => { if (e.target.dataset.t) { sitesTab = e.target.dataset.t; renderSites(); } };
+  const check = async () => {
+    const domain = $("#c-domain").value.trim(); if (!domain) return;
+    try {
+      const r = await api("/rules/check", { method: "POST", body: { domain, mac: $("#c-dev").value || null } });
+      const forDev = $("#c-dev").value;
+      $("#c-out").innerHTML = `<div class="alert ${r.blocked ? "bad" : "ok"}"><b>${esc(r.domain)}</b> is <b>${r.blocked ? "BLOCKED" : "ALLOWED"}</b> right now
+          ${forDev ? "for " + esc(devName(forDev)) : ""} — ${esc(r.reason)}.
+          ${r.lists ? `<div class="small" style="margin-top:4px">Matched ${r.lists.map(h => `<b>${esc(h.entry)}</b> on ${esc(h.list)}`).join(", ")}</div>` : ""}</div>
+        <div class="row">
+          ${r.blocked && r.kind === "list" ? `<button class="btn" id="c-allow">✅ Allow ${esc(r.domain)}</button>` : ""}
+          ${r.blocked && r.kind === "block_rule" ? `<button class="btn" id="c-rule">Edit the rule</button>` : ""}
+          ${!r.blocked && r.kind !== "allow_rule" ? `<button class="btn" id="c-block">⛔ Block ${esc(r.domain)}</button>` : ""}
+          ${r.kind === "allow_rule" ? `<button class="btn" id="c-rule">Edit the allow rule</button>` : ""}
+          ${r.kind === "paused" || r.kind === "limit" ? `<a class="btn" href="#/device/${encodeURIComponent(forDev)}">Open device</a>` : ""}
+        </div>`;
+      const devs = forDev ? [forDev] : "*";
+      if ($("#c-allow")) $("#c-allow").onclick = () => ruleForm({ action: "allow", domain: r.domain, devices: devs }, () => { renderSites(); });
+      if ($("#c-block")) $("#c-block").onclick = () => ruleForm({ action: "block", domain: r.domain, devices: devs }, () => { renderSites(); });
+      if ($("#c-rule")) $("#c-rule").onclick = async () => { rulesCache = await api("/rules"); ruleForm(rulesCache.find(x => x.id === r.rule_id), renderSites); };
+    } catch (e) { $("#c-out").innerHTML = `<div class="alert">${esc(e.message)}</div>`; }
+  };
+  $("#c-go").onclick = check;
+  $("#c-domain").onkeydown = e => { if (e.key === "Enter") check(); };
+  sitesTab === "allowed" ? drawAllowed() : drawBlocked();
+}
+
+async function drawAllowed() {
+  const r = await api("/sites?kind=allowed");
+  $("#s-body").innerHTML = `<div class="panel"><div class="row spread"><h2>Always allowed</h2><button class="btn primary" id="a-add">+ Allow a site</button></div>
+    <p class="muted" style="margin-top:0">Allowed sites are never blocked by block lists — use this when a list blocks something you need (a bank, a game, a work site).
+      Pause, time limits and "block the entire internet" rules still apply.</p>
+    ${rulesTable(r.rules)}</div>`;
+  $("#a-add").onclick = () => ruleForm({ action: "allow" }, renderSites);
+  bindRuleButtons(renderSites);
+}
+
+let blockedQ = "";
+async function drawBlocked(offset = 0) {
+  const r = await api(`/sites?kind=blocked&q=${encodeURIComponent(blockedQ)}&offset=${offset}&limit=100`);
+  if (offset === 0) {
+    $("#s-body").innerHTML = `
+      <div class="panel"><div class="row spread"><h2>Your blocked sites</h2><button class="btn primary" id="b-add">+ Block a site</button></div>
+        ${rulesTable(r.rules)}</div>
+      <div class="panel"><h2>Sites on your block lists</h2>
+        <p class="muted" style="margin-top:0">${r.lists.length ? `${r.list_total.toLocaleString()} sites from ${r.lists.length} switched-on list${r.lists.length === 1 ? "" : "s"}: ${r.lists.map(l => `<b>${esc(l.name)}</b> (${l.count.toLocaleString()}${l.devices === "*" ? "" : ", some devices"})`).join(", ")}.`
+          : `No block lists are switched on. Turn some on in the <a href="#/blocker">Blocker</a> page.`} Subdomains of each site are blocked too.</p>
+        <input type="search" id="b-q" placeholder="Search all lists, e.g. tiktok, casino, .xyz" value="${esc(blockedQ)}" style="width:100%">
+        <div class="muted small" id="b-count" style="margin:8px 0"></div>
+        <div id="b-list"></div>
+        <div class="row" style="justify-content:center;margin-top:10px"><button class="btn small" id="b-more" style="display:none">Show more</button></div>
+      </div>`;
+    $("#b-add").onclick = () => ruleForm({ action: "block" }, renderSites);
+    bindRuleButtons(renderSites);
+    let t;
+    $("#b-q").oninput = e => { clearTimeout(t); t = setTimeout(() => { blockedQ = e.target.value; drawBlockedResults(0); }, 300); };
+  }
+  showBlockedResults(r, offset);
+}
+async function drawBlockedResults(offset) {
+  const r = await api(`/sites?kind=blocked&q=${encodeURIComponent(blockedQ)}&offset=${offset}&limit=100`);
+  showBlockedResults(r, offset);
+}
+function showBlockedResults(r, offset) {
+  const q = blockedQ.trim();
+  if (q.length < 2) {
+    $("#b-count").textContent = "Type at least 2 letters to search.";
+    $("#b-list").innerHTML = ""; $("#b-more").style.display = "none"; return;
+  }
+  $("#b-count").textContent = r.matches ? `${r.matches.toLocaleString()} blocked site${r.matches === 1 ? "" : "s"} match${r.matches === 1 ? "es" : ""} "${q}"` : `No blocked sites match "${q}" — it isn't on any of your switched-on lists.`;
+  const rows = r.items.map(i => `<tr><td class="mono">${esc(i.domain)}</td><td class="muted small hide-sm">${i.lists.map(esc).join(", ")}</td>
+    <td style="text-align:right"><button class="btn small" data-allow="${esc(i.domain)}">Allow</button></td></tr>`).join("");
+  if (offset === 0) $("#b-list").innerHTML = r.items.length ? `<table><tr><th>Site</th><th class="hide-sm">On list</th><th></th></tr><tbody id="b-rows">${rows}</tbody></table>` : "";
+  else $("#b-rows").insertAdjacentHTML("beforeend", rows);
+  const shown = offset + r.items.length;
+  $("#b-more").style.display = shown < r.matches ? "" : "none";
+  $("#b-more").onclick = () => drawBlockedResults(shown);
+  $$("[data-allow]").forEach(b => b.onclick = () => ruleForm({ action: "allow", domain: b.dataset.allow }, renderSites));
 }
 
 // ------------------------------------------------------ list site viewer
@@ -989,6 +1088,7 @@ async function route() {
     if (h.startsWith("#/device/")) await renderDevice(decodeURIComponent(h.slice(9)));
     else if (h.startsWith("#/groups")) await renderGroups();
     else if (h.startsWith("#/blocker")) await renderBlocker();
+    else if (h.startsWith("#/sites")) await renderSites();
     else if (h.startsWith("#/health")) { await renderHealth(); refreshTimer = setInterval(() => $("#modal").classList.contains("hidden") && !($("#speedo") && $("#speedo").classList.contains("running")) && renderHealth(), 60000); }
     else if (h.startsWith("#/settings")) await renderSettings();
     else { await renderDevices(); refreshTimer = setInterval(() => { if (!$("#modal").classList.contains("hidden")) return;
