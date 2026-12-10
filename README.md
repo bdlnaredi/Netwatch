@@ -65,6 +65,17 @@ If the router doesn't let you change DNS, you can set the DNS server on each dev
 
 If another DNS app (Pi-hole, AdGuard Home) is already using port 53 on your server, the blocker won't start. The dashboard will say so.
 
+## DHCP server (optional)
+
+NetWatch can hand out IP addresses instead of the router (using dnsmasq, the same engine as Pi-hole). Benefits: **fixed IPs** for any device (set in the device's Edit), every device's **name** is known, every device uses the **blocker automatically**, and devices can be reached by name (e.g. `tv.lan`). The router stays the gateway to the internet.
+
+It's **off by default**. Settings → DHCP server:
+1. Press **Check for other DHCP servers** (it should find the router).
+2. Turn off the router's DHCP: **Local Network → LAN → DHCP Server** (may need the admin login on Netplus routers). The Archer C7, as an access point, should already have DHCP off.
+3. Check again, then **Turn DHCP server on**. Devices switch over as their old addresses expire (turn Wi‑Fi off/on to switch at once).
+
+NetWatch keeps checking every 30 minutes and alerts you if another DHCP server appears. **If the Unraid server is off for a long time, new devices can't join** — turn the router's DHCP back on in that case.
+
 ## Phone alerts
 
 In **Settings → Phone alerts** add either:

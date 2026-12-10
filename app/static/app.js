@@ -261,7 +261,7 @@ async function renderDevice(mac) {
         <div>Type</div><div>${ICONS[d.kind]} ${KIND_NAMES[d.kind] || d.kind}</div>
         <div>Device name</div><div>${esc(d.hostname || "—")}</div>
         <div>Maker</div><div>${esc(d.vendor || "Unknown")}</div>
-        <div>IP address</div><div class="mono">${esc(d.ip || "—")}</div>
+        <div>IP address</div><div class="mono">${esc(d.ip || "—")}${d.fixed_ip ? ` <span class="badge alw">FIXED ${esc(d.fixed_ip)}</span>` : ""}</div>
         <div>MAC address</div><div class="mono">${esc(d.mac)}</div>
         <div>First seen</div><div>${when(d.first_seen)}</div>
         <div>Daily limit</div><div>${lim ? hm(lim) + (d.limit_minutes ? "" : " (from group)") : "None"}</div>
@@ -309,14 +309,18 @@ function editDevice(d) {
       <div class="row"><input type="number" id="e-limh" min="0" max="24" value="${Math.floor((d.limit_minutes || 0) / 60)}" style="width:80px"> h
         <input type="number" id="e-limm" min="0" max="59" step="5" value="${(d.limit_minutes || 0) % 60}" style="width:80px"> min</div>
       <div class="muted small" style="margin-top:4px">0 = no limit${d.group_name ? " (the group's limit is used)" : ""}. Counts the time the device is connected to Wi‑Fi, not screen time. When it's used up, the internet stops until midnight.</div></div>
+    <div class="field"><label>Fixed IP address (optional)</label><input type="text" id="e-fixed" value="${esc(d.fixed_ip || "")}" placeholder="e.g. 192.168.0.50">
+      <div class="muted small" style="margin-top:4px">Always gives this device the same address. Works when NetWatch's DHCP server is on (Settings → DHCP server).</div></div>
     <label class="inline"><input type="checkbox" id="e-watch" ${d.watch ? "checked" : ""}> Alert me when this device goes offline or comes back</label>
     <div class="field" style="margin-top:12px"><label>Notes</label><textarea id="e-notes" rows="2">${esc(d.notes)}</textarea></div>
     <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="e-save">Save</button></div>`);
   $("#e-save").onclick = async () => {
     const limit = (+$("#e-limh").value || 0) * 60 + (+$("#e-limm").value || 0);
-    await api("/devices/" + d.mac, { method: "PATCH", body: { name: $("#e-name").value, kind: $("#e-kind").value, notes: $("#e-notes").value,
-      known: true, group_id: +$("#e-group").value, watch: $("#e-watch").checked, limit_minutes: limit } });
-    closeModal(); toast("Saved"); renderDevice(d.mac);
+    try {
+      await api("/devices/" + d.mac, { method: "PATCH", body: { name: $("#e-name").value, kind: $("#e-kind").value, notes: $("#e-notes").value,
+        known: true, group_id: +$("#e-group").value, watch: $("#e-watch").checked, limit_minutes: limit, fixed_ip: $("#e-fixed").value.trim() } });
+      closeModal(); toast("Saved"); renderDevice(d.mac);
+    } catch (e) { toast(e.message); }
   };
 }
 
@@ -805,6 +809,7 @@ async function renderSettings() {
       <div class="muted small">Same login you use at the router's web page. Many ZTE routers allow only one person logged in at a time, so NetWatch logs in briefly every few minutes and logs out again — if the router page in your browser logs you out, that's why. A longer interval avoids it.</div>
       <div class="muted small">You get an alert at 80% and 100% of the limit (if phone alerts are set up). Netplus plans are usually unlimited with a fair-use limit — enter that here if you have one.</div>
     </div>
+    <div class="panel" id="dhcp-panel"><h2>DHCP server</h2><div class="muted">Loading…</div></div>
     <div class="panel"><h2>Blocker</h2>
       <div class="field"><label>Upstream DNS servers (comma separated)</label><input type="text" id="s-dns" value="${esc(s.upstream_dns)}">
         <div class="muted small" style="margin-top:4px">Allowed requests are passed to these. 1.1.1.1 is Cloudflare, 8.8.8.8 is Google.</div></div>
@@ -850,6 +855,7 @@ async function renderSettings() {
       Object.assign(s, body);
     } catch (e) { toast(e.message); }
   };
+  renderDhcpPanel();
   $("#s-rtest").onclick = async () => {
     const out = $("#s-rout");
     out.innerHTML = `<div class="alert">Logging in to the router… (takes up to 30 seconds)</div>`;
@@ -870,6 +876,59 @@ async function renderSettings() {
   };
   $("#install").onclick = async () => { if (window._installPrompt) { window._installPrompt.prompt(); window._installPrompt = null; } };
   if ($("#logout")) $("#logout").onclick = async () => { await api("/logout", { method: "POST" }); location.reload(); };
+}
+
+// ------------------------------------------------------------ dhcp panel
+async function renderDhcpPanel() {
+  const box = $("#dhcp-panel"); if (!box) return;
+  let d; try { d = await api("/dhcp"); } catch (e) { box.innerHTML = `<h2>DHCP server</h2><div class="alert">${esc(e.message)}</div>`; return; }
+  const c = d.config, st = d.state, on = c.enabled;
+  const statusLine = on ? (st.running ? `<div class="alert ok">✓ NetWatch is handing out IP addresses (${c.start} – ${c.end}). ${d.leases.length} devices have an address from it.</div>`
+      : `<div class="alert bad">✕ DHCP server is switched on but not running: ${esc(st.error || "starting…")}</div>`)
+    : `<div class="alert">DHCP server is <b>off</b>. Your router is handing out IP addresses.</div>`;
+  const others = st.last_check ? (st.other_servers.length ? `<div class="alert bad">Another DHCP server is on: ${st.other_servers.map(o => `<b>${esc(o.server)}</b>`).join(", ")}. Turn off DHCP on your router before switching NetWatch's on.</div>`
+      : `<div class="alert ok">✓ No other DHCP server found (checked ${ago(st.last_check)}).</div>`) : "";
+  box.innerHTML = `<h2>DHCP server</h2>
+    <p class="muted" style="margin-top:0">Let NetWatch hand out IP addresses instead of the router. Then you can give devices fixed IPs, NetWatch learns every device's name,
+      and every device uses the blocker automatically. Devices still use your router (${esc(c.gateway || "router")}) to reach the internet.</p>
+    ${statusLine}${others}
+    <div class="two-f">
+      <div class="field"><label>First address</label><input type="text" id="d-start" value="${esc(c.start)}"></div>
+      <div class="field"><label>Last address</label><input type="text" id="d-end" value="${esc(c.end)}"></div>
+      <div class="field"><label>Lease time (hours)</label><input type="number" id="d-lease" min="0.5" max="720" step="0.5" value="${esc(c.lease_hours)}"></div>
+      <div class="field"><label>Gateway (your router)</label><input type="text" id="d-gw" value="${esc(c.gateway)}"></div>
+      <div class="field"><label>DNS server given to devices</label><input type="text" id="d-dns" value="${esc(c.dns)}"></div>
+      <div class="field"><label>Local domain</label><input type="text" id="d-domain" value="${esc(c.domain)}"></div>
+    </div>
+    <div class="muted small" style="margin-bottom:10px">Devices with a fixed IP: ${d.reservations.length ? d.reservations.map(r => `${esc(r.display)} → <span class="mono">${esc(r.fixed_ip)}</span>`).join(", ") : "none yet (set one in a device's Edit)"}.
+      Devices can be reached by name, e.g. <span class="mono">tv.${esc(c.domain)}</span>.</div>
+    <div class="row">
+      <button class="btn" id="d-check">🔍 Check for other DHCP servers</button>
+      ${on ? `<button class="btn primary" id="d-save">Save DHCP settings</button><button class="btn danger" id="d-off">Turn DHCP server off</button>`
+        : `<button class="btn primary" id="d-on">Turn DHCP server on</button><button class="btn" id="d-save">Save without turning on</button>`}
+    </div>
+    <details class="muted small" ${on ? "" : "open"}><summary>How to switch over safely</summary><ol>
+      <li>Press <b>Check for other DHCP servers</b> — it should find your router.</li>
+      <li>On the router page go to <b>Local Network → LAN → DHCP Server</b> and turn it <b>off</b>, then save. (On Netplus routers this may need the admin login.) Make sure the Archer C7's DHCP is off too — as an access point it normally is.</li>
+      <li>Check again — it should now say no other DHCP server, then press <b>Turn DHCP server on</b>.</li>
+      <li>Devices move over when their old address expires; turning Wi‑Fi off and on makes it immediate.</li>
+      <li>To undo: turn NetWatch's DHCP off and the router's DHCP back on. <b>If the Unraid server is off for long, new devices can't join</b> until it's back or you turn the router's DHCP on.</li></ol></details>
+    ${d.leases.length ? `<details style="margin-top:8px"><summary>Addresses handed out (${d.leases.length})</summary><table style="margin-top:8px"><tr><th>Device</th><th>IP</th><th class="hide-sm">MAC</th><th>Renews in</th></tr>
+      ${d.leases.sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true })).map(l => `<tr><td>${ICONS[l.kind] || ""} ${esc(l.name || "Unknown")}</td><td class="mono">${esc(l.ip)}</td><td class="mono hide-sm">${esc(l.mac)}</td><td>${l.left == null ? "never" : dur(l.left)}</td></tr>`).join("")}</table></details>` : ""}`;
+  const body = (enabled, force) => ({ enabled, force: !!force, start: $("#d-start").value.trim(), end: $("#d-end").value.trim(),
+    lease_hours: +$("#d-lease").value || 12, gateway: $("#d-gw").value.trim(), dns: $("#d-dns").value.trim(), domain: $("#d-domain").value.trim() });
+  const save = async (enabled, force) => {
+    try { await api("/dhcp", { method: "PUT", body: body(enabled, force) }); toast(enabled ? "DHCP server is on" : "Saved"); renderDhcpPanel(); }
+    catch (e) {
+      if (/Another DHCP server/.test(e.message) && confirm(e.message + "\n\nTurn NetWatch's DHCP on anyway? (Not recommended — two DHCP servers cause connection problems.)")) return save(enabled, true);
+      toast(e.message);
+    }
+  };
+  $("#d-check").onclick = async () => { $("#d-check").disabled = true; $("#d-check").textContent = "Checking…";
+    try { await api("/dhcp/check", { method: "POST" }); } catch (e) { toast(e.message); } renderDhcpPanel(); };
+  if ($("#d-on")) $("#d-on").onclick = () => save(true);
+  if ($("#d-off")) $("#d-off").onclick = () => { if (confirm("Turn off NetWatch's DHCP server? Turn your router's DHCP back on first, or new devices won't get an address.")) save(false); };
+  $("#d-save").onclick = () => save(on);
 }
 
 // ----------------------------------------------------------------- router

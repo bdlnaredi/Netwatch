@@ -1,6 +1,8 @@
 """NetWatch web app and API."""
 import hashlib
 import hmac
+import ipaddress
+import re
 import json
 import logging
 import os
@@ -13,11 +15,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response as RawRespons
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import blocker, db, export, health, notify, scanner, usage
+from . import blocker, db, dhcp, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -183,6 +185,7 @@ class DeviceEdit(BaseModel):
     group_id: int | None = None
     watch: bool | None = None
     limit_minutes: int | None = None
+    fixed_ip: str | None = None
 
 
 @app.patch("/api/devices/{mac}")
@@ -202,6 +205,16 @@ def edit_device(mac: str, body: DeviceEdit):
         db.x("UPDATE devices SET watch=? WHERE mac=?", (1 if body.watch else 0, mac))
     if body.limit_minutes is not None:
         db.x("UPDATE devices SET limit_minutes=? WHERE mac=?", (max(0, min(body.limit_minutes, 1440)), mac))
+    if body.fixed_ip is not None:
+        ip = body.fixed_ip.strip()
+        if ip:
+            others = [r for r in dhcp.reservations() if r["mac"] != mac] + [{"mac": mac, "fixed_ip": ip}]
+            errs = [e for e in dhcp.validate(dhcp.effective(), others) if "Fixed IP" in e or "detected" in e]
+            if errs:
+                raise HTTPException(400, errs[0])
+        db.x("UPDATE devices SET fixed_ip=? WHERE mac=?", (ip, mac))
+        if dhcp.setting("dhcp_enabled") == "1":
+            dhcp.poke()
     blocker.BLOCKER.refresh_devices()
     return {"ok": True}
 
@@ -497,6 +510,74 @@ def put_settings(body: dict):
     return {"ok": True, "note": "Turning the blocker on or off takes effect after restarting the container."}
 
 
+# -------------------------------------------------------------------- dhcp
+
+@app.get("/api/dhcp")
+def get_dhcp():
+    cfg = dhcp.effective()
+    names = {d["mac"]: d for d in db.q("SELECT mac, name, hostname, vendor, kind FROM devices")}
+    now = time.time()
+    ls = []
+    for l in dhcp.leases():
+        d = names.get(l["mac"]) or {}
+        vendor = d.get("vendor") or ""
+        vendor = "" if vendor.startswith("Private") else vendor
+        ls.append(dict(l, name=d.get("name") or d.get("hostname") or l["hostname"] or vendor or "",
+                       kind=d.get("kind", "other"), left=max(0, l["expires"] - now) if l["expires"] else None))
+    res = []
+    for r in dhcp.reservations():
+        res.append(dict(r, display=r["name"] or r["hostname"] or r["mac"]))
+    return {"config": cfg, "state": {k: v for k, v in dhcp.STATE.items()}, "leases": ls, "reservations": res,
+            "problems": dhcp.validate(cfg) if cfg["subnet"] else []}
+
+
+class DhcpIn(BaseModel):
+    enabled: bool
+    start: str
+    end: str
+    lease_hours: float = 12
+    gateway: str = ""
+    dns: str = ""
+    domain: str = "lan"
+    force: bool = False
+
+
+@app.put("/api/dhcp")
+def put_dhcp(body: DhcpIn):
+    cfg = dict(dhcp.effective(), start=body.start.strip(), end=body.end.strip(), lease_hours=body.lease_hours,
+               gateway=body.gateway.strip() or dhcp.effective()["gateway"], dns=body.dns.strip() or dhcp.effective()["dns"],
+               domain=re.sub(r"[^a-z0-9.-]", "", body.domain.lower()).strip(".") or "lan")
+    errs = dhcp.validate(cfg)
+    if errs:
+        raise HTTPException(400, errs[0])
+    if body.enabled and dhcp.setting("dhcp_enabled") != "1" and not body.force:
+        others = dhcp.STATE["other_servers"] if time.time() - dhcp.STATE["last_check"] < 600 else None
+        if others is None:
+            try:
+                others = dhcp.check_now()
+            except Exception as e:
+                raise HTTPException(400, f"Couldn't check for other DHCP servers: {e}")
+        if others:
+            raise HTTPException(409, "Another DHCP server is still on: " + ", ".join(o["server"] for o in others)
+                                + ". Turn off DHCP on your router first.")
+    for k, v in (("dhcp_start", cfg["start"]), ("dhcp_end", cfg["end"]), ("dhcp_lease_hours", cfg["lease_hours"]),
+                 ("dhcp_gateway", body.gateway.strip()), ("dhcp_dns", body.dns.strip()), ("dhcp_domain", cfg["domain"]),
+                 ("dhcp_enabled", "1" if body.enabled else "0")):
+        db.set_setting(k, v)
+    dhcp.apply()
+    if body.enabled and not dhcp.STATE["running"]:
+        raise HTTPException(500, dhcp.STATE["error"] or "The DHCP server didn't start")
+    return {"ok": True, "running": dhcp.STATE["running"]}
+
+
+@app.post("/api/dhcp/check")
+def dhcp_check():
+    try:
+        return {"servers": dhcp.check_now()}
+    except Exception as e:
+        raise HTTPException(400, f"Check failed: {e}")
+
+
 @app.post("/api/notify/test")
 def notify_test():
     if not notify.configured():
@@ -667,3 +748,4 @@ def startup():
     blocker.start_dns()
     health.start()
     usage.start()
+    dhcp.start()

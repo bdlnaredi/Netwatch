@@ -24,6 +24,14 @@ def seed():
     from . import usage
     usage.STATE.update(status="ok", router="192.168.1.1", rx_rate=23.6, tx_rate=2.1, last=now)
     health.STATE.update(online=True, since=now - 3 * 3600, internet_ms=18.4, router_ms=1.2, last_check=now)
+    from . import dhcp
+    import os
+    os.makedirs(dhcp.DIR, exist_ok=True)
+    with open(dhcp.LEASES, "w") as f:
+        for mac, ip, host in (("02:1a:2b:3c:4d:5e", "192.168.1.105", "Galaxy-S24"), ("a4:77:33:12:34:56", "192.168.1.50", "*"),
+                              ("76:9f:10:44:55:66", "192.168.1.131", "*"), ("fc:65:de:77:88:99", "192.168.1.140", "echo")):
+            f.write(f"{int(now) + 30000} {mac} {ip} {host} *\n")
+    dhcp.STATE.update(running=True, last_check=now - 300, other_servers=[])
     if db.q1("SELECT COUNT(*) c FROM devices")["c"]:
         return
     scanner.load_vendors()
@@ -53,7 +61,8 @@ def seed():
     gid = db.x("INSERT INTO groups(name,icon,limit_minutes) VALUES('Kids','🧒',180)")
     db.x("INSERT INTO groups(name,icon) VALUES('Guests','🧳')")
     db.x("UPDATE devices SET group_id=? WHERE mac IN ('02:1a:2b:3c:4d:5e','a4:77:33:12:34:56')", (gid,))
-    db.x("UPDATE devices SET watch=1 WHERE mac='a4:77:33:12:34:56'")
+    db.x("UPDATE devices SET watch=1, fixed_ip='192.168.1.50' WHERE mac='a4:77:33:12:34:56'")
+    db.set_setting("dhcp_enabled", "1")
     db.x("UPDATE devices SET pause_until=? WHERE mac='fc:65:de:77:88:99'", (now + 1800,))
     db.x("INSERT INTO rules(action,domain,devices,days,enabled,created) VALUES('safesearch','safesearch',?,'0123456',1,?)",
          ('["group:%d"]' % gid, now))

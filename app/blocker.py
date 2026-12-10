@@ -211,6 +211,27 @@ class Blocker:
 
 BLOCKER = Blocker()
 
+_local = {"t": 0, "map": {}}
+
+
+def local_ip(qname):
+    """Answer home device names: 'tv', 'tv.lan', 'papas-phone.lan'."""
+    name = qname.lower().rstrip(".")
+    domain = (db.get_setting("dhcp_domain") or "lan").lower()
+    if name.endswith("." + domain):
+        name = name[: -len(domain) - 1]
+    if "." in name or not name:
+        return None
+    if time.time() - _local["t"] > 30:
+        m = {}
+        for d in db.q("SELECT name, hostname, ip FROM devices WHERE ip != ''"):
+            for n in (d["name"], d["hostname"]):
+                s = re.sub(r"[^a-z0-9-]+", "-", (n or "").lower()).strip("-")
+                if s and s not in m:
+                    m[s] = d["ip"]
+        _local.update(t=time.time(), map=m)
+    return _local["map"].get(name)
+
 
 def update_list(lst):
     os.makedirs(LIST_DIR, exist_ok=True)
@@ -326,6 +347,13 @@ class Resolver:
                 reply.add_answer(RR(qname, QTYPE.AAAA, rdata=AAAA("::"), ttl=60))
             return reply
         _count(False)
+        if qtype in (QTYPE.A, QTYPE.AAAA):
+            local = local_ip(qname)
+            if local:
+                reply = request.reply()
+                if qtype == QTYPE.A:
+                    reply.add_answer(RR(qname, QTYPE.A, rdata=A(local), ttl=60))
+                return reply
         target = BLOCKER.safesearch(qname, client) if qtype in (QTYPE.A, QTYPE.AAAA, QTYPE.HTTPS) else None
         if target:
             reply = request.reply()

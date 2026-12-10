@@ -181,14 +181,14 @@ class ZTERouter:
                 text = self._get(f"/?_type=menuView&_tag={view}{suffix}&_={self._g()}").text
             except requests.RequestException:
                 continue
-            if text.strip() and "SessionTimeout" not in text[:300]:
+            if text.strip() and "SessionTimeout" not in text[:300] and "404 Not Found" not in text[:300]:
                 return text
-        return text
+        return ""
 
     def view_tags(self, view, report):
         """Open a page and list the data scripts it uses (also looking inside its .js files)."""
         html = self.open_view(view)
-        info = {"length": len(html), "sample": re.sub(r"\s+", " ", html[:400])}
+        info = {"length": len(html), "sample": re.sub(r"\s+", " ", html[:300])}
         texts = [html]
         scripts = [u for u in SCRIPT_RE.findall(html) if not u.startswith("http")][:6]
         info["scripts"] = scripts
@@ -221,6 +221,9 @@ class ZTERouter:
         done = set()
         for v in views:
             tags = self.view_tags(v, report)
+            if not report["views"][v]["length"]:
+                report["views"][v] = "not on this router"
+                continue
             for t in known_tags:
                 if t not in tags:
                     tags.append(t)
@@ -247,6 +250,47 @@ class ZTERouter:
                 found[f"{tag.split('.lua')[0]}|{group}|{instance_label(f, i)}"] = (c, f)
         report.setdefault("tags", {})[tag] = {"instances": len(insts), "with_byte_counters": with_bytes,
                                              "fields": fields_seen[:60]}
+
+
+VIEW_RE = [re.compile(r"_tag=([A-Za-z][A-Za-z0-9_]{2,40})"),
+           re.compile(r"""menuView[^"'\n]{0,40}["']([A-Za-z][A-Za-z0-9_]{2,40})["']"""),
+           re.compile(r"""["']([a-z][A-Za-z0-9]{2,40}(?:Status|Info|Stat|Statu))["']"""),
+           re.compile(r"""["']([a-z][a-z0-9]*(?:Status|Info)[A-Za-z0-9]*)["']""")]
+
+
+def discover_views(router, report):
+    """Read the router's main page and its scripts, and list page names that look like status pages."""
+    info = report.setdefault("menu", {})
+    try:
+        main = router._get("/").text
+    except requests.RequestException as e:
+        info["error"] = str(e)[:100]
+        return []
+    info["main_length"] = len(main)
+    info["main_sample"] = re.sub(r"\s+", " ", main[:300])
+    texts = [main]
+    scripts = [u for u in SCRIPT_RE.findall(main) if not u.startswith("http")][:15]
+    info["scripts"] = scripts
+    for src in scripts:
+        try:
+            texts.append(router._get(src if src.startswith("/") else "/" + src).text)
+        except requests.RequestException:
+            pass
+    names = set()
+    for t in texts:
+        for rx in VIEW_RE:
+            names.update(rx.findall(t))
+    names = {n for n in names if not n.endswith("_lua") and not SKIP_TAG.search(n)
+             and n not in ("loginData", "menuView", "menuData", "login_entry", "login_token")}
+    # Status-looking pages first.
+    ranked = sorted(names, key=lambda n: (0 if re.search(r"status|stat|info", n, re.I) else 1, n))[:40]
+    working = []
+    for n in ranked:
+        if router.open_view(n):
+            working.append(n)
+    info["candidates"] = ranked
+    info["working_views"] = working
+    return working
 
 
 def pick_wan(found):
@@ -277,10 +321,13 @@ def read(host, username, password, report=None):
             r.s.get(r.base + "/", timeout=10)
         except requests.RequestException:
             pass
-        wan = pick_wan(r.collect(WAN_VIEWS, WAN_TAGS, report.setdefault("wan", {})))
+        found_views = discover_views(r, report)
+        wan_views = [v for v in found_views if re.search(r"wan|internet|pon", v, re.I)] + WAN_VIEWS
+        lan_views = [v for v in found_views if not re.search(r"wan|internet|pon", v, re.I)] + LAN_VIEWS
+        wan = pick_wan(r.collect(list(dict.fromkeys(wan_views)), WAN_TAGS, report.setdefault("wan", {})))
         if wan:
             return "wan", wan
-        lan_found = r.collect(LAN_VIEWS, LAN_TAGS, report.setdefault("lan", {}))
+        lan_found = r.collect(list(dict.fromkeys(lan_views)), LAN_TAGS, report.setdefault("lan", {}))
         # On LAN ports the router "receives" what devices upload and "sends" what they download.
         lan = {k: (c[1], c[0]) for k, (c, f) in lan_found.items()}
         if lan:

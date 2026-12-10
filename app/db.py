@@ -110,6 +110,7 @@ MIGRATIONS = [
     ("devices", "watch", "INTEGER DEFAULT 0"),
     ("devices", "limit_minutes", "INTEGER DEFAULT 0"),
     ("devices", "pause_until", "REAL DEFAULT 0"),
+    ("devices", "fixed_ip", "TEXT DEFAULT ''"),
 ]
 
 BUILTIN_LISTS = [
@@ -143,6 +144,9 @@ DEFAULT_SETTINGS = {
     "router_password": "",
     "router_host": "",
     "router_poll_minutes": "5",
+    "dhcp_enabled": "0",
+    "dhcp_lease_hours": "12",
+    "dhcp_domain": "lan",
 }
 
 
