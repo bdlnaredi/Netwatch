@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>NetWatch</Name>
+  <Repository>ghcr.io/bdlnaredi/netwatch:latest</Repository>
+  <Registry>https://github.com/bdlnaredi/netwatch/pkgs/container/netwatch</Registry>
+  <Network>host</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/bdlnaredi/netwatch</Support>
+  <Project>https://github.com/bdlnaredi/netwatch</Project>
+  <Overview>See every device on your home network, when each one is online and for how long, and block websites for all devices or chosen ones (with schedules and ready-made block lists). Network Type must stay "host".</Overview>
+  <Category>Network:Management Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8790]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/bdlnaredi/netwatch/main/app/static/icon.svg</Icon>
+  <ExtraParams>--cap-add=NET_RAW --cap-add=NET_ADMIN</ExtraParams>
+  <Config Name="Web UI port" Target="WEB_PORT" Default="8790" Mode="" Description="Port for the dashboard." Type="Variable" Display="always" Required="true" Mask="false">8790</Config>
+  <Config Name="Admin password" Target="ADMIN_PASSWORD" Default="" Mode="" Description="Password for the dashboard. Leave empty for no password (not recommended)." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Upstream DNS" Target="UPSTREAM_DNS" Default="1.1.1.1,8.8.8.8" Mode="" Description="DNS servers used for websites that aren't blocked. Can also be changed in the dashboard." Type="Variable" Display="always" Required="false" Mask="false">1.1.1.1,8.8.8.8</Config>
+  <Config Name="Time zone" Target="TZ" Default="Asia/Kolkata" Mode="" Description="Used for daily totals and schedules." Type="Variable" Display="always" Required="true" Mask="false">Asia/Kolkata</Config>
+  <Config Name="App data" Target="/data" Default="/mnt/user/appdata/netwatch" Mode="rw" Description="Database and block lists." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/netwatch</Config>
+  <Config Name="Network interface" Target="INTERFACE" Default="" Mode="" Description="Leave empty to detect automatically (usually br0 or eth0)." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Subnet" Target="SUBNET" Default="" Mode="" Description="Leave empty to detect automatically, e.g. 192.168.1.0/24." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Router IP" Target="ROUTER_IP" Default="" Mode="" Description="Leave empty to detect automatically." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="DNS listen IP" Target="BIND_IP" Default="" Mode="" Description="Leave empty to use the server's LAN address." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+</Container>

@@ -1,0 +1,66 @@
+# NetWatch
+
+A small app for your Unraid server that:
+
+- **Finds every device on your home network**: phones, laptops, TVs, cameras and smart speakers, with their name, maker, IP and MAC address. New devices are flagged so you can spot strangers on your Wi‑Fi.
+- **Tracks when each device is online**: time online today, a 14-day chart, a 30-day total and recent sessions.
+- **Blocks websites**: for every device or chosen ones, always or on a schedule (e.g. block Instagram on the kids' tablet from 22:00 to 06:00, or turn off the whole internet at bedtime). You can also turn on ready-made lists for ads and trackers, adult sites, gambling and social media.
+
+NetWatch does **not** record which websites anyone visits. The blocker only keeps a daily count of how many requests it answered and how many it blocked.
+
+> Data used per device (MB/GB) is not available. The ZTE router from Netplus doesn't report it.
+
+## Install on Unraid
+
+### Option A: template (Community Apps style)
+1. Copy `unraid/netwatch.xml` to `/boot/config/plugins/dockerMan/templates-user/my-netwatch.xml` on your flash drive.
+2. Go to **Docker → Add Container**, pick **netwatch** from the template list.
+3. Set an **Admin password**, keep **Network Type: host**, and click **Apply**.
+4. Open `http://YOUR-UNRAID-IP:8790`.
+
+### Option B: Docker Compose
+Use `docker-compose.yml` from this repo (change `ADMIN_PASSWORD` first).
+
+The container needs **host networking** and the `NET_RAW` and `NET_ADMIN` capabilities to find devices and to answer DNS on your network.
+
+## Turn on the website blocker
+
+Devices only get blocked if they use NetWatch as their DNS server. Set this once on the router:
+
+1. Open the ZTE router page (usually `http://192.168.1.1`) and log in. The details are on the router sticker; Netplus support can give you the admin login if the default doesn't work.
+2. Find **Local Network → LAN → DHCP Server** (on some models it's **Network → LAN → DHCP**).
+3. Set **Primary DNS** to your Unraid server's IP address. Leave **Secondary DNS** empty or set it to the same IP, because any other server lets devices skip the blocker.
+4. Save, then turn Wi‑Fi off and on again on your devices (or wait a few hours).
+5. On Android phones turn off **Settings → Network → Private DNS**. In Chrome or Edge turn off **Use secure DNS**. Both skip the blocker.
+
+If the router doesn't let you change DNS, you can set the DNS server on each device's Wi‑Fi settings instead.
+
+**Important:** devices that use NetWatch for DNS can't open websites while your Unraid server or the container is off. If that happens, change the router's DNS back to automatic.
+
+If another DNS app (Pi-hole, AdGuard Home) is already using port 53 on your server, the blocker won't start. The dashboard will say so.
+
+## Good to know
+
+- **Phones use private (random) MAC addresses** on each Wi‑Fi network. They show up as "Unknown device". Open the device and give it a name. On Android you can switch the home Wi‑Fi to "Use device MAC" so it stays the same.
+- **Online time** is based on scans every 60 seconds. Sleeping phones sometimes don't answer, so a device is marked offline only after 3 missed scans (changeable in Settings).
+- Website blocking works by name (DNS). Apps that use their own secure DNS or a VPN skip it.
+
+## Settings (environment variables)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `WEB_PORT` | `8790` | Dashboard port |
+| `ADMIN_PASSWORD` | *(empty)* | Dashboard password |
+| `UPSTREAM_DNS` | `1.1.1.1,8.8.8.8` | Where allowed lookups go |
+| `TZ` | `Asia/Kolkata` | Time zone for days and schedules |
+| `INTERFACE`, `SUBNET`, `ROUTER_IP`, `BIND_IP` | auto | Override detection |
+| `DNS_PORT` | `53` | DNS port (testing only) |
+
+## Development
+
+```bash
+pip install -r requirements.txt
+DEMO=1 DATA_DIR=./data python run.py   # fake devices, no network access needed
+```
+
+The Docker image is built by GitHub Actions and published to `ghcr.io/bdlnaredi/netwatch` on every push to `main` and on `v*` tags.

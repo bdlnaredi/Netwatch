@@ -1,0 +1,286 @@
+"""Website blocker: block rules, block lists, and the DNS server that applies them.
+
+Privacy: this module never records which sites a device asks for. It only keeps
+daily totals of how many requests were answered and how many were blocked.
+"""
+import logging
+import os
+import re
+import socket
+import threading
+import time
+import urllib.request
+
+from . import db, scanner
+
+log = logging.getLogger("netwatch.blocker")
+
+LIST_DIR = os.path.join(db.DATA_DIR, "lists")
+DOMAIN_RE = re.compile(r"^(?:\*\.)?[a-z0-9_]([a-z0-9_-]{0,62}\.)*[a-z0-9_-]{1,63}\.?$")
+
+STATE = {"dns_running": False, "dns_error": "", "bind": ""}
+
+
+def clean_domain(text):
+    d = (text or "").strip().lower()
+    d = re.sub(r"^[a-z]+://", "", d)
+    d = d.split("/")[0].split(":")[0].strip(".")
+    if d.startswith("*."):
+        d = d[2:]
+    if d.startswith("www."):
+        d = d[4:]
+    return d
+
+
+def valid_domain(d):
+    return d == "*" or bool(DOMAIN_RE.match(d))
+
+
+def parse_list(text):
+    out = set()
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line or line.startswith("!"):
+            continue
+        if line.startswith("||"):
+            line = line[2:].split("^")[0]
+            dom = line
+        else:
+            parts = line.split()
+            dom = parts[1] if len(parts) >= 2 and parts[0] in ("0.0.0.0", "127.0.0.1", "::", "::1") else parts[0]
+        dom = dom.lower().strip(".")
+        if dom in ("localhost", "localhost.localdomain", "local", "broadcasthost", "0.0.0.0", "ip6-localhost"):
+            continue
+        if "." in dom and DOMAIN_RE.match(dom):
+            out.add(dom)
+    return out
+
+
+def in_window(rule, now=None):
+    """Is the rule active now? days: '0'..'6' = Mon..Sun. Times 'HH:MM'; empty = all day."""
+    t = time.localtime(now or time.time())
+    days = rule.get("days") or "0123456"
+    start, end = rule.get("start_time") or "", rule.get("end_time") or ""
+    if not start or not end:
+        return str(t.tm_wday) in days
+    cur = f"{t.tm_hour:02d}:{t.tm_min:02d}"
+    if start <= end:
+        return str(t.tm_wday) in days and start <= cur < end
+    # Overnight, e.g. 22:00 -> 06:00
+    if cur >= start:
+        return str(t.tm_wday) in days
+    if cur < end:
+        return str((t.tm_wday - 1) % 7) in days
+    return False
+
+
+class Blocker:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.rules = []
+        self.lists = []  # (devices, set_of_domains)
+        self.ip_mac = {}
+        self.ip_mac_time = 0
+
+    def reload(self):
+        rules = []
+        for r in db.q("SELECT * FROM rules WHERE enabled=1"):
+            r["devices"] = db.parse_devices(r["devices"])
+            rules.append(r)
+        lists = []
+        for l in db.q("SELECT * FROM lists WHERE enabled=1"):
+            path = os.path.join(LIST_DIR, f"{l['id']}.txt")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    lists.append((db.parse_devices(l["devices"]), set(f.read().split())))
+        with self.lock:
+            self.rules, self.lists = rules, lists
+
+    def mac_of(self, ip):
+        if time.time() - self.ip_mac_time > 20:
+            self.ip_mac = {d["ip"]: d["mac"] for d in db.q("SELECT ip,mac FROM devices WHERE ip!=''")}
+            self.ip_mac_time = time.time()
+        return self.ip_mac.get(ip)
+
+    @staticmethod
+    def applies(devices, mac):
+        return devices == "*" or (mac is not None and mac in devices)
+
+    def is_blocked(self, qname, client_ip):
+        name = qname.lower().rstrip(".")
+        labels = name.split(".")
+        suffixes = {".".join(labels[i:]) for i in range(len(labels))}
+        mac = self.mac_of(client_ip)
+        now = time.time()
+        with self.lock:
+            rules, lists = self.rules, self.lists
+        for r in rules:
+            if r["action"] == "allow" and self.applies(r["devices"], mac) and in_window(r, now) \
+                    and (r["domain"] in suffixes):
+                return False
+        for r in rules:
+            if r["action"] == "block" and self.applies(r["devices"], mac) and in_window(r, now) \
+                    and (r["domain"] == "*" or r["domain"] in suffixes):
+                return True
+        for devices, domains in lists:
+            if self.applies(devices, mac) and not suffixes.isdisjoint(domains):
+                return True
+        return False
+
+
+BLOCKER = Blocker()
+
+
+def update_list(lst):
+    os.makedirs(LIST_DIR, exist_ok=True)
+    try:
+        req = urllib.request.Request(lst["url"], headers={"User-Agent": "NetWatch/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            text = resp.read().decode("utf-8", errors="ignore")
+        domains = parse_list(text)
+        with open(os.path.join(LIST_DIR, f"{lst['id']}.txt"), "w") as f:
+            f.write("\n".join(sorted(domains)))
+        db.x("UPDATE lists SET count=?, last_update=?, error='' WHERE id=?", (len(domains), time.time(), lst["id"]))
+    except Exception as e:
+        db.x("UPDATE lists SET error=? WHERE id=?", (str(e)[:200], lst["id"]))
+
+
+def refresh_lists(force=False):
+    for lst in db.q("SELECT * FROM lists WHERE enabled=1"):
+        if force or time.time() - (lst["last_update"] or 0) > 86400 \
+                or not os.path.exists(os.path.join(LIST_DIR, f"{lst['id']}.txt")):
+            update_list(lst)
+    BLOCKER.reload()
+
+
+# ---------------------------------------------------------------- DNS server
+
+class _Quiet:
+    """dnslib logger that records nothing (no per-site history is kept)."""
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+_counts = {"q": 0, "b": 0}
+_counts_lock = threading.Lock()
+
+
+def _count(blocked):
+    with _counts_lock:
+        _counts["q"] += 1
+        if blocked:
+            _counts["b"] += 1
+
+
+def _flush_counts():
+    while True:
+        time.sleep(30)
+        with _counts_lock:
+            q, b = _counts["q"], _counts["b"]
+            _counts["q"] = _counts["b"] = 0
+        if q or b:
+            db.bump_stats(q, b)
+
+
+PRIVATE_PTR = ("10.in-addr.arpa", "168.192.in-addr.arpa") + tuple(f"{i}.172.in-addr.arpa" for i in range(16, 32))
+
+
+class Resolver:
+    def __init__(self):
+        self.cache = {}
+        self.cache_lock = threading.Lock()
+
+    def upstreams(self, qname):
+        name = qname.lower().rstrip(".")
+        router = scanner.STATE.get("net", {}).get("gateway")
+        if router and ("." not in name or name.endswith(".lan") or name.endswith(".local")
+                       or name.endswith(PRIVATE_PTR) or name.endswith(".home")):
+            return [router]
+        ups = [u.strip() for u in (db.get_setting("upstream_dns") or "1.1.1.1").split(",") if u.strip()]
+        return ups or ["1.1.1.1"]
+
+    def resolve(self, request, handler):
+        from dnslib import QTYPE, RR, A, AAAA, DNSRecord, RCODE
+        qname = str(request.q.qname)
+        qtype = request.q.qtype
+        client = handler.client_address[0]
+        if BLOCKER.is_blocked(qname, client):
+            _count(True)
+            reply = request.reply()
+            if qtype == QTYPE.A:
+                reply.add_answer(RR(qname, QTYPE.A, rdata=A("0.0.0.0"), ttl=60))
+            elif qtype == QTYPE.AAAA:
+                reply.add_answer(RR(qname, QTYPE.AAAA, rdata=AAAA("::"), ttl=60))
+            return reply
+        _count(False)
+        key = (qname.lower(), qtype)
+        now = time.time()
+        with self.cache_lock:
+            hit = self.cache.get(key)
+        if hit and hit[0] > now:
+            reply = DNSRecord.parse(hit[1])
+            reply.header.id = request.header.id
+            return reply
+        data = request.pack()
+        for up in self.upstreams(qname):
+            try:
+                raw = DNSRecord.parse(data).send(up, 53, timeout=2.5)
+                reply = DNSRecord.parse(raw)
+                if reply.header.tc:
+                    reply = DNSRecord.parse(DNSRecord.parse(data).send(up, 53, tcp=True, timeout=3))
+                ttls = [rr.ttl for rr in reply.rr] or [30]
+                ttl = max(10, min(min(ttls), 300))
+                if reply.header.rcode in (RCODE.NOERROR, RCODE.NXDOMAIN):
+                    with self.cache_lock:
+                        if len(self.cache) > 8000:
+                            self.cache.clear()
+                        self.cache[key] = (now + ttl, reply.pack())
+                reply.header.id = request.header.id
+                return reply
+            except Exception:
+                continue
+        reply = request.reply()
+        reply.header.rcode = RCODE.SERVFAIL
+        return reply
+
+
+def start_dns():
+    if db.get_setting("dns_enabled") != "1":
+        STATE["dns_error"] = "Blocker is turned off in Settings."
+        return
+    from dnslib.server import DNSServer
+
+    def run():
+        # Wait for the scanner to find our LAN address so we bind to it, not 0.0.0.0
+        # (Unraid's VM manager may already use port 53 on another address).
+        for _ in range(30):
+            if scanner.STATE.get("net", {}).get("ip"):
+                break
+            time.sleep(1)
+        bind = os.environ.get("BIND_IP") or scanner.STATE.get("net", {}).get("ip") or "0.0.0.0"
+        port = int(os.environ.get("DNS_PORT", "53"))
+        resolver = Resolver()
+        try:
+            udp = DNSServer(resolver, port=port, address=bind, logger=_Quiet())
+            tcp = DNSServer(resolver, port=port, address=bind, tcp=True, logger=_Quiet())
+            udp.start_thread()
+            tcp.start_thread()
+            STATE.update(dns_running=True, dns_error="", bind=f"{bind}:{port}")
+            log.info("DNS blocker listening on %s:%s", bind, port)
+        except OSError as e:
+            STATE.update(dns_running=False, dns_error=f"Could not use port {port} on {bind}: {e}. "
+                                                       "Another DNS app (Pi-hole, AdGuard) may be using it.")
+            log.error(STATE["dns_error"])
+
+    BLOCKER.reload()
+    threading.Thread(target=run, daemon=True, name="dns").start()
+    threading.Thread(target=_flush_counts, daemon=True).start()
+
+    def list_loop():
+        while True:
+            try:
+                refresh_lists()
+            except Exception:
+                log.exception("list refresh failed")
+            time.sleep(3600)
+    threading.Thread(target=list_loop, daemon=True).start()

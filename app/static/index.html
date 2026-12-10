@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1116">
+<title>NetWatch</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><img src="/static/icon.svg" alt=""> NetWatch</a>
+  <nav>
+    <a href="#/" data-nav="devices">Devices</a>
+    <a href="#/blocker" data-nav="blocker">Blocker</a>
+    <a href="#/settings" data-nav="settings">Settings</a>
+  </nav>
+</header>
+<main id="view"><div class="loading">Loading…</div></main>
+<div id="toast"></div>
+<div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
