@@ -19,8 +19,9 @@ def seed():
     now = time.time()
     scanner.STATE.update(last_scan=now, net={"interface": "br0", "ip": "192.168.1.20", "mac": "d8:3a:dd:01:02:03",
                                              "subnet": "192.168.1.0/24", "gateway": "192.168.1.1"})
-    from . import blocker
+    from . import blocker, health
     blocker.STATE.update(dns_running=True, bind="192.168.1.20:53")
+    health.STATE.update(online=True, since=now - 3 * 3600, internet_ms=18.4, router_ms=1.2, last_check=now)
     if db.q1("SELECT COUNT(*) c FROM devices")["c"]:
         return
     scanner.load_vendors()
@@ -47,5 +48,20 @@ def seed():
         day = time.strftime("%Y-%m-%d", time.localtime(now - d * 86400))
         q = random.randint(15000, 30000)
         db.x("INSERT INTO daily_stats(day,queries,blocked) VALUES(?,?,?)", (day, q, int(q * random.uniform(.08, .2))))
-    from . import blocker
-    blocker.STATE.update(dns_running=True, bind="192.168.1.20:53")
+    gid = db.x("INSERT INTO groups(name,icon,limit_minutes) VALUES('Kids','🧒',180)")
+    db.x("INSERT INTO groups(name,icon) VALUES('Guests','🧳')")
+    db.x("UPDATE devices SET group_id=? WHERE mac IN ('02:1a:2b:3c:4d:5e','a4:77:33:12:34:56')", (gid,))
+    db.x("UPDATE devices SET watch=1 WHERE mac='a4:77:33:12:34:56'")
+    db.x("UPDATE devices SET pause_until=? WHERE mac='fc:65:de:77:88:99'", (now + 1800,))
+    db.x("INSERT INTO rules(action,domain,devices,days,enabled,created) VALUES('safesearch','safesearch',?,'0123456',1,?)",
+         ('["group:%d"]' % gid, now))
+    for i in range(3):
+        st = now - (i + 1) * 2.3 * 86400
+        db.x("INSERT INTO outages(start,end) VALUES(?,?)", (st, st + random.randint(120, 3000)))
+    for i in range(20):
+        db.x("INSERT INTO speedtests(ts,down,up,ping) VALUES(?,?,?,?)",
+             (now - i * 6 * 3600, random.uniform(70, 98), random.uniform(60, 95), random.uniform(6, 14)))
+    for i in range(1440):
+        ts = now - i * 60
+        db.x("INSERT INTO health(ts,ok,internet_ms,router_ms) VALUES(?,?,?,?)",
+             (ts, 1, random.uniform(12, 30) + (40 if 600 < i < 640 else 0), random.uniform(0.6, 2)))

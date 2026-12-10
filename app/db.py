@@ -67,17 +67,53 @@ CREATE TABLE IF NOT EXISTS daily_stats (
     queries INTEGER DEFAULT 0,
     blocked INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    icon TEXT DEFAULT '👪',
+    limit_minutes INTEGER DEFAULT 0,
+    pause_until REAL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS outages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start REAL,
+    end REAL
+);
+CREATE TABLE IF NOT EXISTS health (
+    ts REAL PRIMARY KEY,
+    ok INTEGER,
+    internet_ms REAL,
+    router_ms REAL
+);
+CREATE TABLE IF NOT EXISTS speedtests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL,
+    down REAL,
+    up REAL,
+    ping REAL,
+    error TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
 """
 
+# Extra columns added after version 1.0 (added automatically to old databases).
+MIGRATIONS = [
+    ("devices", "group_id", "INTEGER DEFAULT 0"),
+    ("devices", "watch", "INTEGER DEFAULT 0"),
+    ("devices", "limit_minutes", "INTEGER DEFAULT 0"),
+    ("devices", "pause_until", "REAL DEFAULT 0"),
+]
+
 BUILTIN_LISTS = [
     ("Ads & trackers", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"),
     ("Adult sites", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts"),
     ("Gambling", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts"),
     ("Social media", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts"),
+    ("Malware", "https://urlhaus.abuse.ch/downloads/hostfile/"),
+    ("Scams & phishing", "https://phishing.army/download/phishing_army_blocklist.txt"),
 ]
 
 DEFAULT_SETTINGS = {
@@ -85,6 +121,16 @@ DEFAULT_SETTINGS = {
     "scan_interval": os.environ.get("SCAN_INTERVAL", "60"),
     "offline_after": "3",
     "dns_enabled": "1",
+    "telegram_token": "",
+    "telegram_chat": "",
+    "ntfy_url": "",
+    "alert_new_device": "1",
+    "alert_internet": "1",
+    "alert_offline": "1",
+    "alert_ip_conflict": "1",
+    "alert_speed_below": "0",
+    "speedtest_hours": "6",
+    "initial_scan_done": "0",
 }
 
 
@@ -98,8 +144,12 @@ def conn():
         _conn.executescript(SCHEMA)
         for k, v in DEFAULT_SETTINGS.items():
             _conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
-        if _conn.execute("SELECT COUNT(*) FROM lists WHERE builtin=1").fetchone()[0] == 0:
-            for name, url in BUILTIN_LISTS:
+        for table, col, decl in MIGRATIONS:
+            cols = [r[1] for r in _conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            if col not in cols:
+                _conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        for name, url in BUILTIN_LISTS:
+            if not _conn.execute("SELECT 1 FROM lists WHERE url=?", (url,)).fetchone():
                 _conn.execute("INSERT INTO lists(name,url,builtin) VALUES(?,?,1)", (name, url))
     return _conn
 
@@ -141,12 +191,12 @@ def bump_stats(queries=0, blocked=0):
 
 
 def parse_devices(value):
-    """'*' means all devices, otherwise a JSON list of MACs."""
+    """'*' means all devices, otherwise a JSON list of MACs and 'group:ID' entries."""
     if not value or value == "*":
         return "*"
     try:
         v = json.loads(value)
-        return [m.lower() for m in v] if isinstance(v, list) else "*"
+        return [str(m).lower() for m in v] if isinstance(v, list) else "*"
     except Exception:
         return "*"
 
@@ -157,3 +207,10 @@ def cleanup():
     day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 400 * 86400))
     x("DELETE FROM presence WHERE day < ?", (day,))
     x("DELETE FROM daily_stats WHERE day < ?", (day,))
+    x("DELETE FROM health WHERE ts < ?", (time.time() - 30 * 86400,))
+    x("DELETE FROM outages WHERE start < ?", (time.time() - 400 * 86400,))
+    x("DELETE FROM speedtests WHERE ts < ?", (time.time() - 400 * 86400,))
+
+
+def local_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""

@@ -4,7 +4,16 @@ A small app for your Unraid server that:
 
 - **Finds every device on your home network**: phones, laptops, TVs, cameras and smart speakers, with their name, maker, IP and MAC address. New devices are flagged so you can spot strangers on your Wi‑Fi.
 - **Tracks when each device is online**: time online today, a 14-day chart, a 30-day total and recent sessions.
-- **Blocks websites**: for every device or chosen ones, always or on a schedule (e.g. block Instagram on the kids' tablet from 22:00 to 06:00, or turn off the whole internet at bedtime). You can also turn on ready-made lists for ads and trackers, adult sites, gambling and social media.
+- **Blocks websites**: for every device, a group or chosen devices, always or on a schedule (e.g. block Instagram on the kids' tablet from 22:00 to 06:00, or turn off the whole internet at bedtime). Ready-made lists for ads and trackers, adult sites, gambling, social media, malware and scams.
+- **Pause the internet** on one device or a whole group for 15 minutes to "until I resume".
+- **Daily time limits**: e.g. 3 hours a day for the kids' tablet; after that its internet stops until midnight. (Counts time connected to Wi‑Fi, not screen time.)
+- **Groups** like "Kids" or "Guests" to pause, limit and set rules for several devices at once.
+- **Safe search**: forces Google SafeSearch and YouTube Restricted Mode (also Bing and DuckDuckGo) on chosen devices.
+- **Phone alerts** through Telegram or ntfy: new device on the Wi‑Fi, internet down / back, a watched device going offline, IP address conflicts, slow speed tests.
+- **Internet health**: checks the connection every minute, keeps an outage log (handy proof for complaints to your ISP), ping chart, and scheduled speed tests (Cloudflare).
+- **Wake-on-LAN** to turn on a PC from the dashboard.
+- **Export** everything to Excel or CSV.
+- **Install on your phone** as an app (Add to Home screen).
 
 NetWatch does **not** record which websites anyone visits. The blocker only keeps a daily count of how many requests it answered and how many it blocked.
 
@@ -39,11 +48,21 @@ If the router doesn't let you change DNS, you can set the DNS server on each dev
 
 If another DNS app (Pi-hole, AdGuard Home) is already using port 53 on your server, the blocker won't start. The dashboard will say so.
 
+## Phone alerts
+
+In **Settings → Phone alerts** add either:
+- **Telegram**: create a bot with @BotFather, press Start in your bot, get your chat ID from @userinfobot.
+- **ntfy**: install the ntfy app, subscribe to a long secret topic name, and paste `https://ntfy.sh/<topic>`.
+
+The "internet is down" alert can only reach you while the internet is down if ntfy runs on your own network (e.g. an ntfy container on Unraid). The "internet is back" alert, with how long it was down, always arrives.
+
 ## Good to know
 
 - **Phones use private (random) MAC addresses** on each Wi‑Fi network. They show up as "Unknown device". Open the device and give it a name. On Android you can switch the home Wi‑Fi to "Use device MAC" so it stays the same.
 - **Online time** is based on scans every 60 seconds. Sleeping phones sometimes don't answer, so a device is marked offline only after 3 missed scans (changeable in Settings).
-- Website blocking works by name (DNS). Apps that use their own secure DNS or a VPN skip it.
+- Website blocking, pause, time limits and safe search work through DNS. Apps that use their own secure DNS or a VPN skip them.
+- Speed tests use about 100–250 MB each on a fast connection. Change how often they run (or turn them off) in Settings.
+- Wake-on-LAN works for wired PCs that have it turned on in the BIOS/network settings.
 
 ## Settings (environment variables)
 

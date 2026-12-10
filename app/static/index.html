@@ -6,14 +6,19 @@
 <meta name="theme-color" content="#0e1116">
 <title>NetWatch</title>
 <link rel="icon" href="/static/icon.svg">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#/"><img src="/static/icon.svg" alt=""> NetWatch</a>
+  <a class="brand" href="#/"><img src="/static/icon.svg" alt=""> <span>NetWatch</span></a>
   <nav>
     <a href="#/" data-nav="devices">Devices</a>
+    <a href="#/groups" data-nav="groups">Groups</a>
     <a href="#/blocker" data-nav="blocker">Blocker</a>
+    <a href="#/health" data-nav="health">Health</a>
     <a href="#/settings" data-nav="settings">Settings</a>
   </nav>
 </header>

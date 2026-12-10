@@ -1,11 +1,16 @@
 // NetWatch dashboard
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const view = $("#view");
 const ICONS = { phone: "📱", computer: "💻", tv: "📺", router: "📡", speaker: "🔊", camera: "📷",
   tablet: "📲", server: "🗄️", console: "🎮", watch: "⌚", other: "🔌" };
+const KIND_NAMES = { phone: "Phone", computer: "Computer", tv: "TV", router: "Router", speaker: "Speaker", camera: "Camera",
+  tablet: "Tablet", server: "Server", console: "Game console", watch: "Watch", other: "Other" };
 const KINDS = Object.keys(ICONS);
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const GROUP_ICONS = ["👪", "🧒", "👧", "👦", "👵", "🧳", "🏠", "🏪", "📺", "🎮", "💼", "🔒"];
 let devicesCache = [];
+let groupsCache = [];
 let filter = "all";
 let search = "";
 let refreshTimer = null;
@@ -28,7 +33,7 @@ async function api(path, opts = {}) {
 
 function toast(msg) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3000);
 }
 
 function ago(ts) {
@@ -45,12 +50,26 @@ function hm(minutes) {
   const h = Math.floor(minutes / 60), m = minutes % 60;
   return h + " h" + (m ? " " + m + " min" : "");
 }
+function dur(sec) { return sec < 60 ? Math.round(sec) + " sec" : hm(sec / 60); }
 function when(ts) {
   return new Date(ts * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
+function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
 function devName(mac) {
   const d = devicesCache.find(x => x.mac === mac);
   return d ? d.display_name : mac;
+}
+function targetName(t) {
+  if (String(t).startsWith("group:")) {
+    const g = groupsCache.find(x => "group:" + x.id === t);
+    return g ? `${g.icon} ${g.name}` : "Deleted group";
+  }
+  return devName(t);
+}
+function forText(devs) {
+  if (devs === "*") return "All devices";
+  if (!devs.length) return "No devices";
+  return devs.map(targetName).map(esc).join(", ");
 }
 function scheduleText(r) {
   const days = (r.days || "0123456");
@@ -58,16 +77,65 @@ function scheduleText(r) {
     : days.split("").map(d => DAYS[+d]).join(", ");
   return r.start_time && r.end_time ? `${dtxt}, ${r.start_time}–${r.end_time}` : (days.length === 7 ? "Always" : dtxt);
 }
-function forText(devs) {
-  if (devs === "*") return "All devices";
-  return devs.map(devName).map(esc).join(", ");
+function pauseText(until) {
+  if (until === -1) return "Paused until you resume";
+  return "Paused until " + clock(until);
+}
+function blockBadge(d) {
+  if (d.blocked_reason === "paused") return '<span class="badge blk">PAUSED</span>';
+  if (d.blocked_reason === "limit") return '<span class="badge blk">LIMIT REACHED</span>';
+  return "";
 }
 
 function closeModal() { $("#modal").classList.add("hidden"); }
-function openModal(html) {
-  $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden");
-}
+function openModal(html) { $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden"); }
 $("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
+
+async function loadBasics() {
+  [devicesCache, groupsCache] = await Promise.all([api("/devices"), api("/groups")]);
+}
+
+// Shared picker: all devices, or chosen groups and devices
+function targetPicker(id, selected) {
+  const all = selected === "*";
+  const sel = all ? [] : selected;
+  return `<label class="inline"><input type="checkbox" id="${id}-all" ${all ? "checked" : ""}> All devices</label>
+    <div class="devpick" id="${id}-list" style="${all ? "display:none" : ""}">
+      ${groupsCache.length ? `<div class="pick-h">Groups</div>` + groupsCache.map(g => `<label><input type="checkbox" value="group:${g.id}" ${sel.includes("group:" + g.id) ? "checked" : ""}> ${esc(g.icon)} ${esc(g.name)} <span class="muted">(${g.devices} devices)</span></label>`).join("") + `<div class="pick-h">Devices</div>` : ""}
+      ${devicesCache.filter(d => d.kind !== "router" && d.kind !== "server").map(d => `<label><input type="checkbox" value="${esc(d.mac)}" ${sel.includes(d.mac) ? "checked" : ""}> ${ICONS[d.kind] || ""} ${esc(d.display_name)} <span class="muted mono">${esc(d.ip)}</span></label>`).join("")}
+    </div>`;
+}
+function bindPicker(id) { $(`#${id}-all`).onchange = e => $(`#${id}-list`).style.display = e.target.checked ? "none" : ""; }
+function readPicker(id) {
+  return $(`#${id}-all`).checked ? "*" : $$(`#${id}-list input:checked`).map(i => i.value);
+}
+
+// Pause menu (device or group)
+function pauseMenu(kind, id, label, current) {
+  const paused = current && (current === -1 || current > Date.now() / 1000);
+  openModal(`<h2>Pause internet: ${esc(label)}</h2>
+    <p class="muted">While paused, websites and apps won't load on ${kind === "group" ? "these devices" : "this device"}.</p>
+    ${paused ? `<div class="alert">${pauseText(current)}</div>` : ""}
+    <div class="pause-grid">
+      ${[[15, "15 min"], [30, "30 min"], [60, "1 hour"], [120, "2 hours"], [240, "4 hours"]].map(([m, l]) => `<button class="btn" data-m="${m}">${l}</button>`).join("")}
+      <button class="btn" data-m="tomorrow">Until tomorrow 6 AM</button>
+      <button class="btn" data-m="forever">Until I resume</button>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      ${paused ? `<button class="btn primary" data-m="0">▶ Resume now</button>` : ""}
+      <button class="btn" onclick="closeModal()">Cancel</button></div>`);
+  $$("#modal-box [data-m]").forEach(b => b.onclick = async () => {
+    let minutes = b.dataset.m;
+    if (minutes === "forever") minutes = null;
+    else if (minutes === "tomorrow") {
+      const t = new Date(); t.setDate(t.getDate() + (t.getHours() >= 6 ? 1 : 0)); t.setHours(6, 0, 0, 0);
+      minutes = Math.ceil((t - Date.now()) / 60000);
+    } else minutes = +minutes;
+    const path = kind === "group" ? `/groups/${id}/pause` : `/devices/${encodeURIComponent(id)}/pause`;
+    await api(path, { method: "POST", body: { minutes } });
+    closeModal(); toast(minutes === 0 ? "Internet resumed" : "Internet paused"); route();
+  });
+}
 
 // ----------------------------------------------------------------- login
 function showLogin() {
@@ -87,112 +155,135 @@ function showLogin() {
 
 // --------------------------------------------------------------- devices
 async function renderDevices() {
-  const [st, devs] = await Promise.all([api("/status"), api("/devices")]);
-  devicesCache = devs;
+  const [st] = await Promise.all([api("/status"), loadBasics()]);
+  const devs = devicesCache;
   const newCount = devs.filter(d => !d.known).length;
   let warn = "";
+  if (st.internet && st.internet.online === false) warn += `<div class="alert bad">❌ The internet is down since ${clock(st.internet.since)}. <a href="#/health">Details</a></div>`;
   if (st.scan_error) warn += `<div class="alert">⚠️ ${esc(st.scan_error)}</div>`;
   if (st.dns && st.dns.dns_error) warn += `<div class="alert">⚠️ Blocker: ${esc(st.dns.dns_error)}</div>`;
+  for (const c of st.conflicts || []) warn += `<div class="alert">⚠️ IP conflict: ${c.macs.map(devName).map(esc).join(" and ")} are both using ${esc(c.ip)}. Restart one of them.</div>`;
+  const chips = [["all", "All"], ["online", "Online"], ["offline", "Offline"], ["new", "New"], ["blocked", "Paused / limited"]]
+    .concat(groupsCache.map(g => ["g" + g.id, `${g.icon} ${g.name}`]));
   view.innerHTML = `
     ${warn}
     <div class="stats">
       <div class="stat"><div class="v">${st.devices_online}</div><div class="l">Online now</div></div>
       <div class="stat"><div class="v">${st.devices_total}</div><div class="l">Devices seen</div></div>
       <div class="stat"><div class="v">${newCount}</div><div class="l">New / unconfirmed</div></div>
-      <div class="stat"><div class="v">${(st.today.blocked || 0).toLocaleString()}</div><div class="l">Requests blocked today</div></div>
+      <a class="stat" href="#/health"><div class="v">${st.internet.online === false ? "Down" : st.internet.internet_ms != null ? Math.round(st.internet.internet_ms) + " ms" : "—"}</div><div class="l">Internet ${st.internet.online === false ? "" : "ping"}</div></a>
     </div>
     <div class="toolbar">
       <input type="search" id="q" placeholder="Search name, IP, maker…" value="${esc(search)}" class="grow" style="min-width:200px">
-      <div class="chips" id="chips">
-        ${[["all", "All"], ["online", "Online"], ["offline", "Offline"], ["new", "New"]].map(([k, l]) =>
-          `<button class="chip ${filter === k ? "on" : ""}" data-f="${k}">${l}</button>`).join("")}
-      </div>
       <button class="btn" id="scan">↻ Scan now</button>
       ${newCount ? `<button class="btn" id="allknown">✓ Mark all as known</button>` : ""}
+    </div>
+    <div class="chips" id="chips" style="margin-bottom:14px">
+      ${chips.map(([k, l]) => `<button class="chip ${filter === k ? "on" : ""}" data-f="${k}">${esc(l)}</button>`).join("")}
     </div>
     <div class="devices" id="list"></div>
     <p class="muted" style="margin-top:14px;font-size:13px">Last scan ${ago(st.last_scan)} on
       ${esc(st.net.interface || "?")} (${esc(st.net.subnet || "?")}). Router ${esc(st.net.gateway || "?")}.</p>`;
   drawList();
   $("#q").oninput = e => { search = e.target.value; drawList(); };
-  $("#chips").onclick = e => { const f = e.target.dataset.f; if (f) { filter = f; renderDevices(); } };
+  $("#chips").onclick = e => { const f = e.target.dataset.f; if (f) { filter = f; $$("#chips .chip").forEach(c => c.classList.toggle("on", c.dataset.f === f)); drawList(); } };
   $("#scan").onclick = async () => { await api("/scan", { method: "POST" }); toast("Scanning… results in a few seconds");
-    setTimeout(() => location.hash.length <= 2 && renderDevices(), 5000); };
+    setTimeout(() => (location.hash || "#/") === "#/" && renderDevices(), 5000); };
   if ($("#allknown")) $("#allknown").onclick = async () => { await api("/devices/mark-all-known", { method: "POST" }); renderDevices(); };
 }
 
 function drawList() {
   const s = search.toLowerCase();
-  const list = devicesCache.filter(d =>
-    (filter === "all" || (filter === "online" && d.online) || (filter === "offline" && !d.online) || (filter === "new" && !d.known)) &&
-    (!s || [d.display_name, d.ip, d.mac, d.vendor, d.hostname].join(" ").toLowerCase().includes(s)));
+  const list = devicesCache.filter(d => {
+    const f = filter === "all" || (filter === "online" && d.online) || (filter === "offline" && !d.online) ||
+      (filter === "new" && !d.known) || (filter === "blocked" && d.blocked_reason) || (filter === "g" + d.group_id);
+    return f && (!s || [d.display_name, d.ip, d.mac, d.vendor, d.hostname, d.group_name].join(" ").toLowerCase().includes(s));
+  });
   $("#list").innerHTML = list.length ? list.map(d => `
-    <a class="dev" href="#/device/${encodeURIComponent(d.mac)}">
+    <a class="dev ${d.blocked_reason ? "is-blocked" : ""}" href="#/device/${encodeURIComponent(d.mac)}">
       <div class="ic">${ICONS[d.kind] || ICONS.other}</div>
       <div class="info">
-        <div class="name">${esc(d.display_name)}${d.known ? "" : '<span class="badge new">NEW</span>'}</div>
+        <div class="name">${esc(d.display_name)}${d.known ? "" : '<span class="badge new">NEW</span>'}${blockBadge(d)}</div>
         <div class="meta"><span class="dot ${d.online ? "on" : ""}"></span>${d.online ? "Online" : "Seen " + ago(d.last_seen)}
           · ${esc(d.ip || "—")}</div>
-        <div class="meta">Online today: ${hm(d.today_minutes)}</div>
+        <div class="meta">Today: ${hm(d.today_minutes)}${d.effective_limit ? ` of ${hm(d.effective_limit)}` : ""}${d.group_name ? ` · ${esc(d.group_icon)} ${esc(d.group_name)}` : ""}</div>
+        ${d.effective_limit ? `<div class="meter"><div style="width:${Math.min(100, d.today_minutes / d.effective_limit * 100)}%"></div></div>` : ""}
       </div>
     </a>`).join("") : `<div class="empty">No devices match.</div>`;
 }
 
 // ---------------------------------------------------------- device page
 async function renderDevice(mac) {
-  if (!devicesCache.length) devicesCache = await api("/devices");
+  await loadBasics();
   const d = await api("/devices/" + encodeURIComponent(mac));
-  const max = Math.max(60, ...d.days.map(x => x.minutes));
+  const max = Math.max(60, d.effective_limit || 0, ...d.days.map(x => x.minutes));
   const avg = d.days.reduce((a, b) => a + b.minutes, 0) / d.days.length;
+  const lim = d.effective_limit;
   view.innerHTML = `
     <p><a href="#/">← All devices</a></p>
     <div class="row spread" style="margin-bottom:18px">
       <div class="row">
-        <div class="dev" style="padding:0;border:0;background:none;cursor:default"><div class="ic" style="width:56px;height:56px;font-size:28px">${ICONS[d.kind] || ICONS.other}</div></div>
-        <div><h1>${esc(d.display_name)}${d.known ? "" : '<span class="badge new">NEW</span>'}</h1>
-          <div class="muted"><span class="dot ${d.online ? "on" : ""}"></span>${d.online ? "Online now" : "Offline · last seen " + ago(d.last_seen)}</div></div>
+        <div class="ic big">${ICONS[d.kind] || ICONS.other}</div>
+        <div><h1>${esc(d.display_name)}${d.known ? "" : '<span class="badge new">NEW</span>'}${blockBadge(d)}</h1>
+          <div class="muted"><span class="dot ${d.online ? "on" : ""}"></span>${d.online ? "Online now" : "Offline · last seen " + ago(d.last_seen)}
+          ${d.group_name ? ` · ${esc(d.group_icon)} ${esc(d.group_name)}` : ""}</div></div>
       </div>
       <div class="row">
         ${d.known ? "" : `<button class="btn primary" id="known">✓ I know this device</button>`}
-        <button class="btn" id="edit">✎ Edit</button>
+        <button class="btn ${d.blocked_reason === "paused" ? "primary" : ""}" id="pause">${d.blocked_reason === "paused" ? "▶ Resume" : "Pause internet"}</button>
         <button class="btn" id="block">⛔ Block a site</button>
+        <button class="btn" id="edit">✎ Edit</button>
       </div>
     </div>
+    ${d.blocked_reason === "paused" ? `<div class="alert bad">${pauseText(d.paused_until)}${d.group_name && !d.pause_until ? ` (the whole ${esc(d.group_name)} group is paused)` : ""}.</div>` : ""}
+    ${d.blocked_reason === "limit" ? `<div class="alert bad">⏱ Today's limit of ${hm(lim)} is used up. Internet comes back at midnight. To give more time, raise the limit in Edit.</div>` : ""}
     <div class="stats">
-      <div class="stat"><div class="v">${hm(d.today_minutes)}</div><div class="l">Online today</div></div>
+      <div class="stat"><div class="v">${hm(d.today_minutes)}</div><div class="l">Online today${lim ? ` (limit ${hm(lim)})` : ""}</div>
+        ${lim ? `<div class="meter"><div style="width:${Math.min(100, d.today_minutes / lim * 100)}%"></div></div>` : ""}</div>
       <div class="stat"><div class="v">${hm(avg)}</div><div class="l">Daily average (14 days)</div></div>
       <div class="stat"><div class="v">${hm(d.month_minutes)}</div><div class="l">Last 30 days</div></div>
     </div>
     <div class="panel"><h2>Time online, last 14 days</h2>
       <div class="chart">${d.days.map((x, i) => `<div class="bar">
-        <div class="fill ${i === 13 ? "today" : ""}" style="height:${Math.max(1, x.minutes / max * 100)}%" data-tip="${hm(x.minutes)}"></div>
+        <div class="fill ${i === 13 ? "today" : ""} ${lim && x.minutes >= lim ? "over" : ""}" style="height:${Math.max(1, x.minutes / max * 100)}%" data-tip="${hm(x.minutes)}"></div>
         <div class="lbl">${i === 13 ? "Today" : new Date(x.day + "T12:00").toLocaleDateString([], { weekday: "short" }).slice(0, 2)}</div></div>`).join("")}
-      </div></div>
+      </div>${lim ? `<div class="muted small" style="margin-top:6px">Red bars are days the ${hm(lim)} limit was reached.</div>` : ""}</div>
     <div class="two">
       <div class="panel"><h2>Details</h2><div class="kv">
-        <div>Name</div><div>${esc(d.name || "—")}</div>
+        <div>Type</div><div>${ICONS[d.kind]} ${KIND_NAMES[d.kind] || d.kind}</div>
         <div>Device name</div><div>${esc(d.hostname || "—")}</div>
         <div>Maker</div><div>${esc(d.vendor || "Unknown")}</div>
         <div>IP address</div><div class="mono">${esc(d.ip || "—")}</div>
         <div>MAC address</div><div class="mono">${esc(d.mac)}</div>
         <div>First seen</div><div>${when(d.first_seen)}</div>
+        <div>Daily limit</div><div>${lim ? hm(lim) + (d.limit_minutes ? "" : " (from group)") : "None"}</div>
+        <div>Offline alert</div><div>${d.watch ? "On" : "Off"}</div>
         <div>Notes</div><div>${esc(d.notes || "—")}</div>
       </div>
-      ${d.private_mac ? `<p class="muted" style="font-size:13px;margin-bottom:0">This device uses a private (random) MAC address, common on phones. Give it a name so you can recognise it.</p>` : ""}
+      ${d.private_mac ? `<p class="muted small">This device uses a private (random) MAC address, common on phones. Give it a name so you can recognise it.</p>` : ""}
+      <div class="row" style="margin-top:14px"><button class="btn small" id="wake">⚡ Wake up (Wake-on-LAN)</button></div>
       </div>
       <div class="panel"><h2>Recent sessions</h2>
         ${d.sessions.length ? `<table><tr><th>Connected</th><th>For</th></tr>${d.sessions.map(s =>
-          `<tr><td>${when(s.start)}</td><td>${s.active ? '<span class="badge alw">now</span> ' : ""}${hm(s.duration / 60)}</td></tr>`).join("")}</table>`
+          `<tr><td>${when(s.start)}</td><td>${s.active ? '<span class="badge alw">now</span> ' : ""}${dur(s.duration)}</td></tr>`).join("")}</table>`
           : `<div class="empty">No sessions yet</div>`}
       </div>
     </div>
-    <div class="panel"><div class="row spread"><h2>Block rules for this device</h2></div>
-      ${rulesTable(d.rules, true)}</div>
+    <div class="panel"><h2>Rules that apply to this device</h2>${rulesTable(d.rules)}</div>
     <p><button class="btn danger small" id="forget">Forget this device</button></p>`;
   bindRuleButtons(() => renderDevice(mac));
   if ($("#known")) $("#known").onclick = async () => { await api("/devices/" + d.mac, { method: "PATCH", body: { known: true } }); renderDevice(mac); };
   $("#edit").onclick = () => editDevice(d);
+  $("#pause").onclick = async () => {
+    if (d.blocked_reason === "paused" && d.pause_until) { await api(`/devices/${d.mac}/pause`, { method: "POST", body: { minutes: 0 } }); toast("Internet resumed"); return renderDevice(mac); }
+    if (d.blocked_reason === "paused") { location.hash = "#/groups"; return toast("The whole group is paused. Resume it on the Groups page."); }
+    pauseMenu("device", d.mac, d.display_name, d.pause_until);
+  };
   $("#block").onclick = () => ruleForm({ devices: [d.mac] }, () => renderDevice(mac));
+  $("#wake").onclick = async () => {
+    try { await api(`/devices/${d.mac}/wake`, { method: "POST" }); toast("Wake-up signal sent. Works only for wired PCs with Wake-on-LAN turned on."); }
+    catch (e) { toast(e.message); }
+  };
   $("#forget").onclick = async () => {
     if (!confirm("Forget this device and its history? It will reappear as new if it connects again.")) return;
     await api("/devices/" + d.mac, { method: "DELETE" }); location.hash = "#/";
@@ -202,40 +293,117 @@ async function renderDevice(mac) {
 function editDevice(d) {
   openModal(`<h2>Edit device</h2>
     <div class="field"><label>Name</label><input type="text" id="e-name" value="${esc(d.name)}" placeholder="${esc(d.hostname || "e.g. Papa's phone")}"></div>
-    <div class="field"><label>Type</label><select id="e-kind">${KINDS.map(k => `<option value="${k}" ${k === d.kind ? "selected" : ""}>${ICONS[k]} ${k}</option>`).join("")}</select></div>
-    <div class="field"><label>Notes</label><textarea id="e-notes" rows="2">${esc(d.notes)}</textarea></div>
+    <div class="two-f">
+      <div class="field"><label>Type</label><select id="e-kind">${KINDS.map(k => `<option value="${k}" ${k === d.kind ? "selected" : ""}>${ICONS[k]} ${KIND_NAMES[k]}</option>`).join("")}</select></div>
+      <div class="field"><label>Group</label><select id="e-group"><option value="0">No group</option>${groupsCache.map(g => `<option value="${g.id}" ${g.id === d.group_id ? "selected" : ""}>${esc(g.icon)} ${esc(g.name)}</option>`).join("")}</select></div>
+    </div>
+    <div class="field"><label>Daily time limit</label>
+      <div class="row"><input type="number" id="e-limh" min="0" max="24" value="${Math.floor((d.limit_minutes || 0) / 60)}" style="width:80px"> h
+        <input type="number" id="e-limm" min="0" max="59" step="5" value="${(d.limit_minutes || 0) % 60}" style="width:80px"> min</div>
+      <div class="muted small" style="margin-top:4px">0 = no limit${d.group_name ? " (the group's limit is used)" : ""}. Counts the time the device is connected to Wi‑Fi, not screen time. When it's used up, the internet stops until midnight.</div></div>
+    <label class="inline"><input type="checkbox" id="e-watch" ${d.watch ? "checked" : ""}> Alert me when this device goes offline or comes back</label>
+    <div class="field" style="margin-top:12px"><label>Notes</label><textarea id="e-notes" rows="2">${esc(d.notes)}</textarea></div>
     <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="e-save">Save</button></div>`);
   $("#e-save").onclick = async () => {
-    await api("/devices/" + d.mac, { method: "PATCH", body: { name: $("#e-name").value, kind: $("#e-kind").value, notes: $("#e-notes").value, known: true } });
+    const limit = (+$("#e-limh").value || 0) * 60 + (+$("#e-limm").value || 0);
+    await api("/devices/" + d.mac, { method: "PATCH", body: { name: $("#e-name").value, kind: $("#e-kind").value, notes: $("#e-notes").value,
+      known: true, group_id: +$("#e-group").value, watch: $("#e-watch").checked, limit_minutes: limit } });
     closeModal(); toast("Saved"); renderDevice(d.mac);
   };
 }
 
+// ---------------------------------------------------------------- groups
+async function renderGroups() {
+  await loadBasics();
+  view.innerHTML = `
+    <div class="row spread"><div><h1>Groups</h1>
+      <p class="sub">Put devices together, like "Kids" or "Guests", to pause them all at once or give them the same time limit and rules.</p></div>
+      <button class="btn primary" id="addg">+ New group</button></div>
+    ${groupsCache.length ? `<div class="groups">${groupsCache.map(g => {
+      const members = devicesCache.filter(d => d.group_id === g.id);
+      return `<div class="panel group">
+        <div class="row spread"><h2 style="margin:0">${esc(g.icon)} ${esc(g.name)} ${g.paused ? '<span class="badge blk">PAUSED</span>' : ""}</h2>
+          <div class="row"><button class="btn small ${g.paused ? "primary" : ""}" data-gpause="${g.id}">${g.paused ? "▶ Resume" : "Pause"}</button>
+          <button class="btn small" data-gedit="${g.id}">Edit</button></div></div>
+        <p class="muted">${g.devices} devices · ${g.online} online · ${g.limit_minutes ? "Limit " + hm(g.limit_minutes) + " per device per day" : "No daily limit"}
+          ${g.paused ? " · " + pauseText(g.pause_until) : ""}</p>
+        ${members.length ? members.map(d => `<a class="member" href="#/device/${encodeURIComponent(d.mac)}"><span class="dot ${d.online ? "on" : ""}"></span>${ICONS[d.kind]} ${esc(d.display_name)}
+          <span class="muted">${hm(d.today_minutes)} today</span>${blockBadge(d)}</a>`).join("") : `<div class="muted small">No devices yet. Open a device and choose this group in Edit, or use Edit here.</div>`}
+      </div>`; }).join("")}</div>` : `<div class="panel empty">No groups yet. Create one, e.g. "Kids", and add their phones and tablets.</div>`}`;
+  $("#addg").onclick = () => groupForm(null);
+  $$("[data-gedit]").forEach(b => b.onclick = () => groupForm(groupsCache.find(g => g.id == b.dataset.gedit)));
+  $$("[data-gpause]").forEach(b => b.onclick = async () => {
+    const g = groupsCache.find(x => x.id == b.dataset.gpause);
+    if (g.paused) { await api(`/groups/${g.id}/pause`, { method: "POST", body: { minutes: 0 } }); toast("Resumed"); renderGroups(); }
+    else pauseMenu("group", g.id, g.name, g.pause_until);
+  });
+}
+
+function groupForm(g) {
+  const members = g ? devicesCache.filter(d => d.group_id === g.id).map(d => d.mac) : [];
+  g = g || { name: "", icon: "👪", limit_minutes: 0 };
+  openModal(`<h2>${g.id ? "Edit group" : "New group"}</h2>
+    <div class="field"><label>Name</label><input type="text" id="g-name" value="${esc(g.name)}" placeholder="e.g. Kids"></div>
+    <div class="field"><label>Icon</label><div class="chips" id="g-icons">${GROUP_ICONS.map(i => `<button type="button" class="chip ${i === g.icon ? "on" : ""}" data-i="${i}">${i}</button>`).join("")}</div></div>
+    <div class="field"><label>Daily time limit for each device</label>
+      <div class="row"><input type="number" id="g-limh" min="0" max="24" value="${Math.floor(g.limit_minutes / 60)}" style="width:80px"> h
+      <input type="number" id="g-limm" min="0" max="59" step="5" value="${g.limit_minutes % 60}" style="width:80px"> min</div>
+      <div class="muted small" style="margin-top:4px">0 = no limit. A device's own limit wins over the group's.</div></div>
+    <div class="field"><label>Devices in this group</label><div class="devpick" id="g-devs">
+      ${devicesCache.filter(d => d.kind !== "router" && d.kind !== "server").map(d => `<label><input type="checkbox" value="${esc(d.mac)}" ${members.includes(d.mac) ? "checked" : ""}> ${ICONS[d.kind]} ${esc(d.display_name)}
+        ${d.group_id && (!g.id || d.group_id !== g.id) ? `<span class="muted">(in ${esc(d.group_name)})</span>` : ""}</label>`).join("")}</div></div>
+    <div class="row spread">${g.id ? `<button class="btn danger" id="g-del">Delete group</button>` : "<span></span>"}
+      <div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="g-save">Save</button></div></div>`);
+  $("#g-icons").onclick = e => { if (e.target.dataset.i) { $$("#g-icons .chip").forEach(c => c.classList.remove("on")); e.target.classList.add("on"); } };
+  $("#g-save").onclick = async () => {
+    const body = { name: $("#g-name").value, icon: ($("#g-icons .on") || {}).dataset?.i || "👪",
+      limit_minutes: (+$("#g-limh").value || 0) * 60 + (+$("#g-limm").value || 0) };
+    try {
+      let id = g.id;
+      if (id) await api("/groups/" + id, { method: "PUT", body });
+      else id = (await api("/groups", { method: "POST", body })).id;
+      const chosen = $$("#g-devs input:checked").map(i => i.value);
+      for (const d of devicesCache) {
+        if (chosen.includes(d.mac) && d.group_id !== id) await api("/devices/" + d.mac, { method: "PATCH", body: { group_id: id } });
+        else if (!chosen.includes(d.mac) && d.group_id === id) await api("/devices/" + d.mac, { method: "PATCH", body: { group_id: 0 } });
+      }
+      closeModal(); toast("Group saved"); renderGroups();
+    } catch (e) { toast(e.message); }
+  };
+  if ($("#g-del")) $("#g-del").onclick = async () => {
+    if (!confirm("Delete this group? Its devices stay, they just leave the group.")) return;
+    await api("/groups/" + g.id, { method: "DELETE" }); closeModal(); renderGroups();
+  };
+}
+
 // --------------------------------------------------------------- blocker
-function rulesTable(rules, compact) {
+const ACTION_BADGE = { block: ["blk", "BLOCK"], allow: ["alw", "ALLOW"], safesearch: ["safe", "SAFE SEARCH"] };
+function rulesTable(rules) {
   if (!rules.length) return `<div class="empty">No rules yet.</div>`;
-  return `<table><tr><th>Website</th><th class="hide-sm">For</th><th>When</th><th>On</th><th></th></tr>
-    ${rules.map(r => `<tr>
-      <td><span class="badge ${r.action === "allow" ? "alw" : "blk"}" style="margin:0 6px 0 0">${r.action === "allow" ? "ALLOW" : "BLOCK"}</span>
-        <b>${r.domain === "*" ? "Entire internet" : esc(r.domain)}</b>${r.note ? `<div class="muted" style="font-size:13px">${esc(r.note)}</div>` : ""}</td>
-      <td class="hide-sm">${forText(typeof r.devices === "string" && r.devices !== "*" ? JSON.parse(r.devices) : r.devices)}</td>
+  return `<table><tr><th>Rule</th><th class="hide-sm">For</th><th>When</th><th>On</th><th></th></tr>
+    ${rules.map(r => {
+      const [cls, label] = ACTION_BADGE[r.action] || ACTION_BADGE.block;
+      const what = r.action === "safesearch" ? "Google, YouTube, Bing" : r.domain === "*" ? "Entire internet" : esc(r.domain);
+      return `<tr>
+      <td><span class="badge ${cls}" style="margin:0 6px 0 0">${label}</span><b>${what}</b>${r.note ? `<div class="muted small">${esc(r.note)}</div>` : ""}</td>
+      <td class="hide-sm">${forText(r.devices)}</td>
       <td>${scheduleText(r)}${r.active_now ? ' <span class="badge blk">active</span>' : ""}</td>
       <td><label class="switch"><input type="checkbox" data-toggle="${r.id}" ${r.enabled ? "checked" : ""}><span></span></label></td>
       <td style="white-space:nowrap"><button class="btn small" data-edit="${r.id}">Edit</button>
-        <button class="btn small danger" data-del="${r.id}">✕</button></td></tr>`).join("")}</table>`;
+        <button class="btn small danger" data-del="${r.id}">✕</button></td></tr>`; }).join("")}</table>`;
 }
 
 let rulesCache = [];
 function bindRuleButtons(after) {
-  view.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+  $$("[data-del]", view).forEach(b => b.onclick = async () => {
     if (!confirm("Delete this rule?")) return;
     await api("/rules/" + b.dataset.del, { method: "DELETE" }); after();
   });
-  view.querySelectorAll("[data-edit]").forEach(b => b.onclick = async () => {
+  $$("[data-edit]", view).forEach(b => b.onclick = async () => {
     rulesCache = await api("/rules");
     ruleForm(rulesCache.find(r => r.id == b.dataset.edit), after);
   });
-  view.querySelectorAll("[data-toggle]").forEach(b => b.onchange = async () => {
+  $$("[data-toggle]", view).forEach(b => b.onchange = async () => {
     rulesCache = await api("/rules");
     const r = rulesCache.find(x => x.id == b.dataset.toggle);
     await api("/rules/" + r.id, { method: "PUT", body: { ...r, enabled: b.checked } });
@@ -245,38 +413,45 @@ function bindRuleButtons(after) {
 
 function ruleForm(rule, after) {
   rule = Object.assign({ action: "block", domain: "", devices: "*", start_time: "", end_time: "", days: "0123456", enabled: true, note: "" }, rule || {});
-  const sel = rule.devices === "*" ? [] : rule.devices;
   const scheduled = !!(rule.start_time && rule.end_time);
   openModal(`<h2>${rule.id ? "Edit rule" : "New rule"}</h2>
     <div class="field"><label>What to do</label><select id="r-action">
-      <option value="block" ${rule.action === "block" ? "selected" : ""}>Block</option>
-      <option value="allow" ${rule.action === "allow" ? "selected" : ""}>Always allow (overrides block lists)</option></select></div>
-    <div class="field"><label>Website</label><input type="text" id="r-domain" value="${rule.domain === "*" ? "" : esc(rule.domain)}" placeholder="e.g. instagram.com">
-      <label style="margin-top:8px;display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="r-all" ${rule.domain === "*" ? "checked" : ""}> Block the entire internet (e.g. bedtime)</label></div>
-    <div class="field"><label>Devices</label>
-      <label style="display:flex;gap:8px;align-items:center;color:var(--text);margin-bottom:6px"><input type="checkbox" id="r-every" ${rule.devices === "*" ? "checked" : ""}> All devices</label>
-      <div class="devpick" id="r-devs" style="${rule.devices === "*" ? "display:none" : ""}">
-        ${devicesCache.filter(d => d.kind !== "router" && d.kind !== "server").map(d => `<label><input type="checkbox" value="${esc(d.mac)}" ${sel.includes(d.mac) ? "checked" : ""}> ${ICONS[d.kind] || ""} ${esc(d.display_name)} <span class="muted mono">${esc(d.ip)}</span></label>`).join("")}
-      </div></div>
-    <div class="field"><label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="r-sched" ${scheduled ? "checked" : ""}> Only at certain times</label>
+      <option value="block" ${rule.action === "block" ? "selected" : ""}>Block a website</option>
+      <option value="allow" ${rule.action === "allow" ? "selected" : ""}>Always allow a website (overrides block lists)</option>
+      <option value="safesearch" ${rule.action === "safesearch" ? "selected" : ""}>Safe search (Google SafeSearch + YouTube Restricted Mode)</option></select></div>
+    <div class="field" id="r-site"><label>Website</label><input type="text" id="r-domain" value="${["*", "safesearch"].includes(rule.domain) ? "" : esc(rule.domain)}" placeholder="e.g. instagram.com">
+      <label class="inline" style="margin-top:8px" id="r-all-l"><input type="checkbox" id="r-all" ${rule.domain === "*" ? "checked" : ""}> Block the entire internet (e.g. bedtime)</label></div>
+    <div class="field" id="r-ss-note" style="display:none"><div class="muted small">Hides adult results on Google and Bing, and turns on YouTube Restricted Mode. Applies in browsers and the YouTube app.</div></div>
+    <div class="field"><label>Devices</label>${targetPicker("r-t", rule.devices)}</div>
+    <div class="field"><label class="inline"><input type="checkbox" id="r-sched" ${scheduled ? "checked" : ""}> Only at certain times</label>
       <div id="r-times" style="${scheduled ? "" : "display:none"};margin-top:8px">
         <div class="row"><input type="time" id="r-start" value="${esc(rule.start_time || "22:00")}"> to <input type="time" id="r-end" value="${esc(rule.end_time || "06:00")}"></div>
       </div>
       <div class="chips" id="r-days" style="margin-top:10px">${DAYS.map((d, i) => `<button type="button" class="chip ${rule.days.includes(i) ? "on" : ""}" data-d="${i}">${d}</button>`).join("")}</div></div>
     <div class="field"><label>Note (optional)</label><input type="text" id="r-note" value="${esc(rule.note)}" placeholder="e.g. Homework time"></div>
     <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="r-save">Save rule</button></div>`);
-  $("#r-every").onchange = e => $("#r-devs").style.display = e.target.checked ? "none" : "";
+  bindPicker("r-t");
+  const syncAction = () => {
+    const a = $("#r-action").value;
+    $("#r-site").style.display = a === "safesearch" ? "none" : "";
+    $("#r-ss-note").style.display = a === "safesearch" ? "" : "none";
+    $("#r-all-l").style.display = a === "block" ? "" : "none";
+    if (a !== "block") $("#r-all").checked = false;
+    $("#r-domain").disabled = $("#r-all").checked;
+  };
+  $("#r-action").onchange = syncAction;
   $("#r-sched").onchange = e => $("#r-times").style.display = e.target.checked ? "" : "none";
-  $("#r-all").onchange = e => $("#r-domain").disabled = e.target.checked;
-  $("#r-domain").disabled = rule.domain === "*";
+  $("#r-all").onchange = syncAction;
+  syncAction();
   $("#r-days").onclick = e => { if (e.target.dataset.d) e.target.classList.toggle("on"); };
   $("#r-save").onclick = async () => {
-    const devices = $("#r-every").checked ? "*" : [...$("#r-devs").querySelectorAll("input:checked")].map(i => i.value);
-    if (devices !== "*" && !devices.length) return toast("Pick at least one device");
+    const devices = readPicker("r-t");
+    if (devices !== "*" && !devices.length) return toast("Pick at least one device or group");
+    const action = $("#r-action").value;
     const body = {
-      action: $("#r-action").value, domain: $("#r-all").checked ? "*" : $("#r-domain").value, devices,
+      action, domain: action === "safesearch" ? "safesearch" : $("#r-all").checked ? "*" : $("#r-domain").value, devices,
       start_time: $("#r-sched").checked ? $("#r-start").value : "", end_time: $("#r-sched").checked ? $("#r-end").value : "",
-      days: [...$("#r-days").querySelectorAll(".on")].map(b => b.dataset.d).join("") || "0123456",
+      days: $$("#r-days .on").map(b => b.dataset.d).join("") || "0123456",
       enabled: rule.enabled !== false && rule.enabled !== 0, note: $("#r-note").value,
     };
     try {
@@ -288,14 +463,14 @@ function ruleForm(rule, after) {
 }
 
 async function renderBlocker() {
-  const [st, rules, lists, devs] = await Promise.all([api("/status"), api("/rules"), api("/lists"), api("/devices")]);
-  devicesCache = devs; rulesCache = rules;
+  const [st, rules, lists] = await Promise.all([api("/status"), api("/rules"), api("/lists"), loadBasics()]);
+  rulesCache = rules;
   const dns = st.dns || {};
   const hist = st.history || [];
   const max = Math.max(1, ...hist.map(h => h.blocked));
   view.innerHTML = `
     <h1>Website blocker</h1>
-    <p class="sub">Block websites for every device or only some, all the time or on a schedule. NetWatch only counts how many requests it blocked — it does not keep a list of the sites anyone visits.</p>
+    <p class="sub">Block websites for every device, a group or single devices, all the time or on a schedule. NetWatch only counts how many requests it blocked — it does not keep a list of the sites anyone visits.</p>
     ${dns.dns_running ? `<div class="alert ok">✓ Blocker is running at <span class="mono">${esc(dns.bind)}</span>. Devices are protected once your router hands out this address as its DNS server — see the setup guide in Settings.</div>`
       : `<div class="alert">⚠️ Blocker is not running. ${esc(dns.dns_error || "")}</div>`}
     <div class="stats">
@@ -304,9 +479,10 @@ async function renderBlocker() {
       <div class="stat"><div class="v">${rules.filter(r => r.enabled).length}</div><div class="l">Active rules</div></div>
       <div class="stat"><div class="v">${lists.filter(l => l.enabled).reduce((a, l) => a + l.count, 0).toLocaleString()}</div><div class="l">Sites on block lists</div></div>
     </div>
-    <div class="panel"><div class="row spread"><h2>Your rules</h2><button class="btn primary" id="add">+ Add rule</button></div>${rulesTable(rules)}</div>
+    <div class="panel"><div class="row spread"><h2>Your rules</h2><div class="row">
+      <button class="btn" id="addss">🛡 Safe search</button><button class="btn primary" id="add">+ Add rule</button></div></div>${rulesTable(rules)}</div>
     <div class="panel"><div class="row spread"><h2>Block lists</h2><div class="row"><button class="btn small" id="refresh">↻ Update lists</button><button class="btn small" id="addlist">+ Add list</button></div></div>
-      <p class="muted" style="margin-top:0">Ready-made lists kept up to date by the community. They update every day.</p>
+      <p class="muted" style="margin-top:0">Ready-made lists kept up to date by the community. They update every day. Malware and Scams are good to turn on for everyone, especially older family members.</p>
       <table><tr><th>List</th><th>Sites</th><th class="hide-sm">For</th><th>On</th><th></th></tr>
       ${lists.map(l => `<tr><td><b>${esc(l.name)}</b>${l.error ? `<div style="color:var(--red);font-size:12px">${esc(l.error)}</div>` : ""}</td>
         <td>${l.count ? l.count.toLocaleString() : (l.enabled ? "loading…" : "—")}</td>
@@ -315,17 +491,18 @@ async function renderBlocker() {
         <td>${l.builtin ? "" : `<button class="btn small danger" data-ldel="${l.id}">✕</button>`}</td></tr>`).join("")}</table></div>
     <div class="panel"><h2>Test a website</h2><div class="row">
       <input type="text" id="t-domain" placeholder="e.g. youtube.com" class="grow">
-      <select id="t-dev"><option value="">Any device</option>${devs.map(d => `<option value="${esc(d.mac)}">${esc(d.display_name)}</option>`).join("")}</select>
+      <select id="t-dev"><option value="">Any device</option>${devicesCache.map(d => `<option value="${esc(d.mac)}">${esc(d.display_name)}</option>`).join("")}</select>
       <button class="btn" id="t-go">Check</button></div><div id="t-out" style="margin-top:10px"></div></div>
     ${hist.length ? `<div class="panel"><h2>Blocked requests per day</h2><div class="chart">${hist.map((h, i) => `<div class="bar">
-      <div class="fill ${i === hist.length - 1 ? "today" : ""}" style="height:${Math.max(1, h.blocked / max * 100)}%;background:${i === hist.length - 1 ? "var(--red)" : "#a8404f"}" data-tip="${h.blocked.toLocaleString()} blocked"></div>
+      <div class="fill red ${i === hist.length - 1 ? "today" : ""}" style="height:${Math.max(1, h.blocked / max * 100)}%" data-tip="${h.blocked.toLocaleString()} blocked"></div>
       <div class="lbl">${h.day.slice(8)}</div></div>`).join("")}</div></div>` : ""}`;
   $("#add").onclick = () => ruleForm(null, renderBlocker);
+  $("#addss").onclick = () => ruleForm({ action: "safesearch", devices: groupsCache.length ? ["group:" + groupsCache[0].id] : "*" }, renderBlocker);
   bindRuleButtons(renderBlocker);
   $("#refresh").onclick = async () => { await api("/lists/refresh", { method: "POST" }); toast("Updating lists in the background"); setTimeout(renderBlocker, 6000); };
   $("#addlist").onclick = () => {
     openModal(`<h2>Add a block list</h2>
-      <div class="field"><label>Name</label><input type="text" id="l-name" placeholder="e.g. Malware"></div>
+      <div class="field"><label>Name</label><input type="text" id="l-name" placeholder="e.g. Crypto scams"></div>
       <div class="field"><label>Link to the list (hosts file or domain list)</label><input type="text" id="l-url" placeholder="https://…"></div>
       <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="l-save">Add</button></div>`);
     $("#l-save").onclick = async () => {
@@ -333,23 +510,21 @@ async function renderBlocker() {
       catch (e) { toast(e.message); }
     };
   };
-  view.querySelectorAll("[data-lon]").forEach(b => b.onchange = async () => {
+  $$("[data-lon]").forEach(b => b.onchange = async () => {
     await api("/lists/" + b.dataset.lon, { method: "PATCH", body: { enabled: b.checked } });
     toast(b.checked ? "List on — downloading" : "List off"); setTimeout(renderBlocker, b.checked ? 5000 : 300);
   });
-  view.querySelectorAll("[data-ldel]").forEach(b => b.onclick = async () => {
+  $$("[data-ldel]").forEach(b => b.onclick = async () => {
     if (confirm("Remove this list?")) { await api("/lists/" + b.dataset.ldel, { method: "DELETE" }); renderBlocker(); }
   });
-  view.querySelectorAll("[data-ldev]").forEach(b => b.onclick = () => {
+  $$("[data-ldev]").forEach(b => b.onclick = () => {
     const l = lists.find(x => x.id == b.dataset.ldev);
-    const sel = l.devices === "*" ? [] : l.devices;
-    openModal(`<h2>${esc(l.name)}: which devices?</h2>
-      <label style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><input type="checkbox" id="ld-all" ${l.devices === "*" ? "checked" : ""}> All devices</label>
-      <div class="devpick" id="ld-devs" style="${l.devices === "*" ? "display:none" : ""}">${devs.map(d => `<label><input type="checkbox" value="${esc(d.mac)}" ${sel.includes(d.mac) ? "checked" : ""}> ${esc(d.display_name)}</label>`).join("")}</div>
+    openModal(`<h2>${esc(l.name)}: which devices?</h2>${targetPicker("ld", l.devices)}
       <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="ld-save">Save</button></div>`);
-    $("#ld-all").onchange = e => $("#ld-devs").style.display = e.target.checked ? "none" : "";
+    bindPicker("ld");
     $("#ld-save").onclick = async () => {
-      const devices = $("#ld-all").checked ? "*" : [...$("#ld-devs").querySelectorAll("input:checked")].map(i => i.value);
+      const devices = readPicker("ld");
+      if (devices !== "*" && !devices.length) return toast("Pick at least one device or group");
       await api("/lists/" + l.id, { method: "PATCH", body: { devices } }); closeModal(); renderBlocker();
     };
   });
@@ -359,58 +534,181 @@ async function renderBlocker() {
   };
 }
 
+// ---------------------------------------------------------------- health
+function lineChart(points, key, color, unit) {
+  const vals = points.map(p => p[key]).filter(v => v != null);
+  if (vals.length < 2) return `<div class="empty">Not enough data yet — check back in an hour.</div>`;
+  const W = 800, H = 160, max = Math.max(...vals) * 1.15, n = points.length;
+  const x = i => i / (n - 1) * W, y = v => H - v / max * H;
+  let d = "", started = false;
+  points.forEach((p, i) => {
+    if (p[key] == null) { started = false; return; }
+    d += (started ? "L" : "M") + x(i).toFixed(1) + "," + y(p[key]).toFixed(1); started = true;
+  });
+  const downs = points.map((p, i) => !p.ok ? `<rect x="${(x(i) - W / n / 2).toFixed(1)}" y="0" width="${(W / n + 1).toFixed(1)}" height="${H}" fill="rgba(240,86,106,.25)"/>` : "").join("");
+  const labels = [0, Math.floor(n / 2), n - 1].map(i => `<span>${clock(points[i].ts)}</span>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="line">${downs}
+    <path d="${d}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+    <div class="row spread muted small">${labels}</div>
+    <div class="muted small">Peak ${Math.round(Math.max(...vals))} ${unit} · typical ${Math.round(vals.slice().sort((a, b) => a - b)[Math.floor(vals.length / 2)])} ${unit}</div>`;
+}
+
+async function renderHealth() {
+  const h = await api("/health");
+  const s = h.state;
+  const tests = h.speedtests.filter(t => !t.error);
+  const last = tests[tests.length - 1];
+  const maxSpeed = Math.max(10, ...tests.map(t => Math.max(t.down, t.up)));
+  view.innerHTML = `
+    <h1>Internet health</h1>
+    <p class="sub">NetWatch checks your Netplus connection every minute and runs speed tests on a schedule.</p>
+    ${s.online === false ? `<div class="alert bad">❌ The internet is down since ${clock(s.since)}. ${s.router_ms != null ? "Your router is answering, so the problem is probably on Netplus's side." : "Your router isn't answering either — check it has power and the lights are normal."}</div>`
+      : s.online ? `<div class="alert ok">✓ Internet is working${s.since ? " — up since " + when(s.since) : ""}.</div>` : `<div class="alert">Checking the connection…</div>`}
+    <div class="stats">
+      <div class="stat"><div class="v">${h.uptime.day}%</div><div class="l">Uptime today (24 h)</div></div>
+      <div class="stat"><div class="v">${h.uptime.week}%</div><div class="l">Uptime 7 days · ${h.outages_week} outages</div></div>
+      <div class="stat"><div class="v">${s.internet_ms != null ? Math.round(s.internet_ms) + " ms" : "—"}</div><div class="l">Ping to internet</div></div>
+      <div class="stat"><div class="v">${s.router_ms != null ? s.router_ms.toFixed(1) + " ms" : "—"}</div><div class="l">Ping to router</div></div>
+    </div>
+    <div class="panel"><div class="row spread"><h2>Speed tests</h2>
+      <button class="btn primary" id="st" ${s.speedtest_running ? "disabled" : ""}>${s.speedtest_running ? esc(s.speedtest_progress || "Running…") : "▶ Run speed test"}</button></div>
+      ${last ? `<div class="stats" style="margin:4px 0 14px">
+        <div class="stat flat"><div class="v">${Math.round(last.down)} <small>Mbps</small></div><div class="l">⬇ Download (${ago(last.ts)})</div></div>
+        <div class="stat flat"><div class="v">${Math.round(last.up)} <small>Mbps</small></div><div class="l">⬆ Upload</div></div>
+        <div class="stat flat"><div class="v">${Math.round(last.ping)} <small>ms</small></div><div class="l">Ping</div></div></div>` : ""}
+      ${tests.length ? `<div class="chart speed">${tests.map((t, i) => `<div class="bar">
+        <div class="pair"><div class="fill" style="height:${t.down / maxSpeed * 100}%" data-tip="⬇ ${Math.round(t.down)} Mbps"></div>
+        <div class="fill up" style="height:${t.up / maxSpeed * 100}%" data-tip="⬆ ${Math.round(t.up)} Mbps"></div></div>
+        <div class="lbl">${i === 0 || new Date(t.ts * 1000).getDate() !== new Date(tests[i - 1].ts * 1000).getDate() ? new Date(t.ts * 1000).getDate() + " " + new Date(t.ts * 1000).toLocaleDateString([], { month: "short" }) : ""}</div></div>`).join("")}</div>
+        <div class="row muted small" style="margin-top:6px"><span class="key"></span> Download <span class="key up"></span> Upload</div>`
+        : `<div class="empty">No speed tests yet.</div>`}
+      ${h.speedtests.length && h.speedtests[h.speedtests.length - 1].error ? `<div class="muted small" style="color:var(--red)">Last test failed: ${esc(h.speedtests[h.speedtests.length - 1].error)}</div>` : ""}
+      <p class="muted small">Each test downloads and uploads for about 20 seconds using Cloudflare's speed test, so it uses some data and briefly slows other devices. Change how often it runs in Settings.</p>
+    </div>
+    <div class="panel"><h2>Ping to the internet, last 24 hours</h2>${lineChart(h.chart, "ms", "var(--accent2)", "ms")}
+      <div class="muted small">Red areas are times the internet was down.</div></div>
+    <div class="panel"><div class="row spread"><h2>Outages</h2><a class="btn small" href="/api/export/outages.csv">⬇ Download log</a></div>
+      ${h.outages.length ? `<table><tr><th>Started</th><th>Lasted</th></tr>${h.outages.map(o => `<tr><td>${when(o.start)}</td>
+        <td>${o.end ? dur(o.duration) : '<span class="badge blk">still down</span> ' + dur(o.duration)}</td></tr>`).join("")}</table>
+        <p class="muted small">You can share this log with Netplus as proof when you complain about outages.</p>`
+        : `<div class="empty">No outages recorded. 🎉</div>`}</div>`;
+  $("#st").onclick = async () => {
+    await api("/speedtest", { method: "POST" }); toast("Speed test started — takes about 30 seconds");
+    const poll = setInterval(async () => {
+      if (!location.hash.startsWith("#/health")) return clearInterval(poll);
+      const x = await api("/health");
+      if (!x.state.speedtest_running) { clearInterval(poll); renderHealth(); }
+      else { $("#st").textContent = x.state.speedtest_progress || "Running…"; $("#st").disabled = true; }
+    }, 2000);
+  };
+}
+
 // -------------------------------------------------------------- settings
 async function renderSettings() {
   const [s, st] = await Promise.all([api("/settings"), api("/status")]);
   const ip = (st.net && st.net.ip) || "YOUR-UNRAID-IP";
+  const tog = (key, label) => `<label class="inline"><label class="switch"><input type="checkbox" data-set="${key}" ${s[key] === "1" ? "checked" : ""}><span></span></label> ${label}</label>`;
   view.innerHTML = `
     <h1>Settings</h1><p class="sub">NetWatch ${esc(st.version)}</p>
-    <div class="panel"><h2>Scanning</h2>
-      <div class="field"><label>Scan every (seconds)</label><input type="number" id="s-int" min="15" max="3600" value="${esc(s.scan_interval)}"></div>
-      <div class="field"><label>Mark a device offline after this many missed scans</label><input type="number" id="s-off" min="1" max="30" value="${esc(s.offline_after)}">
-        <div class="muted" style="font-size:13px;margin-top:4px">Phones go quiet to save battery. 3–5 avoids them flickering offline.</div></div>
+    <div class="panel"><h2>Phone alerts</h2>
+      <p class="muted" style="margin-top:0">Get alerts on your phone through Telegram, ntfy, or both.</p>
+      <div class="two">
+        <div><div class="field"><label>Telegram bot token</label><input type="text" id="s-tgt" value="${esc(s.telegram_token)}" placeholder="123456:ABC-DEF…"></div>
+          <div class="field"><label>Telegram chat ID</label><input type="text" id="s-tgc" value="${esc(s.telegram_chat)}" placeholder="e.g. 987654321"></div>
+          <details class="muted small"><summary>How to set up Telegram</summary><ol>
+            <li>In Telegram, message <b>@BotFather</b>, send <span class="mono">/newbot</span> and follow the steps. Copy the token it gives you.</li>
+            <li>Open your new bot and press <b>Start</b>.</li>
+            <li>Message <b>@userinfobot</b> to get your chat ID (a number).</li></ol></details></div>
+        <div><div class="field"><label>ntfy link</label><input type="text" id="s-ntfy" value="${esc(s.ntfy_url)}" placeholder="https://ntfy.sh/my-secret-topic-name"></div>
+          <details class="muted small"><summary>How to set up ntfy</summary><ol>
+            <li>Install the <b>ntfy</b> app from the Play Store.</li>
+            <li>Tap <b>+</b> and subscribe to a topic with a long, hard-to-guess name.</li>
+            <li>Paste <span class="mono">https://ntfy.sh/</span> + that name here. If you run ntfy on Unraid, use its address instead — then you also get the "internet down" alert while the internet is down.</li></ol></details></div>
+      </div>
+      <div class="alert-toggles">
+        ${tog("alert_new_device", "New device joins the Wi‑Fi")}
+        ${tog("alert_internet", "Internet goes down / comes back")}
+        ${tog("alert_offline", "Watched devices go offline (turn on per device in Edit)")}
+        ${tog("alert_ip_conflict", "IP address conflicts")}
+      </div>
+      <div class="field" style="margin-top:12px"><label>Alert when download speed is below (Mbps, 0 = off)</label><input type="number" id="s-slow" min="0" value="${esc(s.alert_speed_below)}" style="width:120px"></div>
+      <button class="btn" id="s-test">🔔 Send test alert</button> <span class="muted small">(save first)</span>
+    </div>
+    <div class="panel"><h2>Scanning & speed tests</h2>
+      <div class="two-f">
+        <div class="field"><label>Scan every (seconds)</label><input type="number" id="s-int" min="15" max="3600" value="${esc(s.scan_interval)}"></div>
+        <div class="field"><label>Offline after this many missed scans</label><input type="number" id="s-off" min="1" max="30" value="${esc(s.offline_after)}"></div>
+        <div class="field"><label>Run a speed test every (hours, 0 = never)</label><input type="number" id="s-sth" min="0" max="168" value="${esc(s.speedtest_hours)}"></div>
+      </div>
+      <div class="muted small">Phones go quiet to save battery, so 3–5 missed scans avoids them flickering offline. Speed tests use data — every 6 hours is a good balance.</div>
     </div>
     <div class="panel"><h2>Blocker</h2>
       <div class="field"><label>Upstream DNS servers (comma separated)</label><input type="text" id="s-dns" value="${esc(s.upstream_dns)}">
-        <div class="muted" style="font-size:13px;margin-top:4px">Allowed requests are passed to these. 1.1.1.1 is Cloudflare, 8.8.8.8 is Google.</div></div>
-      <label style="display:flex;gap:10px;align-items:center"><label class="switch"><input type="checkbox" id="s-on" ${s.dns_enabled === "1" ? "checked" : ""}><span></span></label> Blocker turned on (restart the container after changing)</label>
+        <div class="muted small" style="margin-top:4px">Allowed requests are passed to these. 1.1.1.1 is Cloudflare, 8.8.8.8 is Google.</div></div>
+      ${tog("dns_enabled", "Blocker turned on (restart the container after changing)")}
     </div>
     <button class="btn primary" id="s-save">Save settings</button>
-    <div class="panel" style="margin-top:20px"><h2>Setup guide: make your devices use the blocker</h2>
+
+    <div class="panel" style="margin-top:20px"><h2>Download your data</h2>
+      <p class="muted" style="margin-top:0">Devices, daily online time (last 90 days), internet outages and speed tests.</p>
+      <div class="row"><a class="btn primary" href="/api/export.xlsx">⬇ Excel file (all sheets)</a>
+        <a class="btn" href="/api/export/devices.csv">Devices CSV</a><a class="btn" href="/api/export/online-time.csv">Online time CSV</a>
+        <a class="btn" href="/api/export/outages.csv">Outages CSV</a><a class="btn" href="/api/export/speedtests.csv">Speed tests CSV</a></div>
+    </div>
+    <div class="panel"><h2>Install on your phone</h2>
+      <p class="muted" style="margin-top:0">Open NetWatch in Chrome on your Android phone, tap <b>⋮</b> → <b>Add to Home screen</b> (or <b>Install app</b>). It opens full-screen like an app.
+      For the full app experience (and access from outside home), open it through your Tailscale or Cloudflare address with https.</p>
+      <button class="btn" id="install" style="${window._installPrompt ? "" : "display:none"}">📲 Install NetWatch</button>
+    </div>
+    <div class="panel"><h2>Setup guide: make your devices use the blocker</h2>
       <ol style="padding-left:20px;margin:0">
         <li>Open your ZTE router's page (usually <span class="mono">192.168.1.1</span>) and log in with the admin details from the sticker or from Netplus.</li>
         <li>Go to <b>Local Network → LAN → DHCP Server</b> (on some models <b>Network → LAN → DHCP</b>).</li>
         <li>Set <b>Primary DNS</b> to <span class="mono">${esc(ip)}</span>. Leave Secondary DNS empty or set it to the same address — any other server there lets devices skip the blocker.</li>
         <li>Save, then reconnect devices to Wi‑Fi (or wait a few hours) so they get the new setting.</li>
-        <li>On Android phones turn off <b>Settings → Private DNS</b>, and in Chrome turn off <b>Use secure DNS</b>, otherwise they skip the blocker.</li>
+        <li>On Android phones turn off <b>Settings → Private DNS</b>, and in Chrome turn off <b>Use secure DNS</b>, otherwise they skip the blocker, pause and time limits.</li>
       </ol>
-      <p class="muted" style="font-size:13px">If your Unraid server is off, devices set this way can't open websites. If that happens, change the router's DNS back to automatic.</p>
+      <p class="muted small">If your Unraid server is off, devices set this way can't open websites. If that happens, change the router's DNS back to automatic.</p>
     </div>
-    ${st.password_required === false ? "" : ""}`;
+    ${st.password_required === false ? "" : `<p><button class="btn small" id="logout">Log out</button></p>`}`;
   $("#s-save").onclick = async () => {
+    const body = { scan_interval: $("#s-int").value, offline_after: $("#s-off").value, speedtest_hours: $("#s-sth").value,
+      upstream_dns: $("#s-dns").value, telegram_token: $("#s-tgt").value.trim(), telegram_chat: $("#s-tgc").value.trim(),
+      ntfy_url: $("#s-ntfy").value.trim(), alert_speed_below: $("#s-slow").value || "0" };
+    $$("[data-set]").forEach(c => body[c.dataset.set] = c.checked ? "1" : "0");
     try {
-      const r = await api("/settings", { method: "PUT", body: { scan_interval: $("#s-int").value, offline_after: $("#s-off").value,
-        upstream_dns: $("#s-dns").value, dns_enabled: $("#s-on").checked ? "1" : "0" } });
-      toast("Saved. " + (s.dns_enabled !== ($("#s-on").checked ? "1" : "0") ? r.note : ""));
+      const r = await api("/settings", { method: "PUT", body });
+      toast("Saved. " + (s.dns_enabled !== body.dns_enabled ? r.note : ""));
+      Object.assign(s, body);
     } catch (e) { toast(e.message); }
   };
+  $("#s-test").onclick = async () => {
+    try { const r = await api("/notify/test", { method: "POST" }); toast("Sent to " + r.sent.join(" and ")); }
+    catch (e) { toast(e.message); }
+  };
+  $("#install").onclick = async () => { if (window._installPrompt) { window._installPrompt.prompt(); window._installPrompt = null; } };
+  if ($("#logout")) $("#logout").onclick = async () => { await api("/logout", { method: "POST" }); location.reload(); };
 }
 
 // ----------------------------------------------------------------- router
 async function route() {
   clearInterval(refreshTimer);
   const h = location.hash || "#/";
-  document.querySelectorAll("[data-nav]").forEach(a => a.classList.toggle("active",
-    (h === "#/" || h.startsWith("#/device")) ? a.dataset.nav === "devices" : h.startsWith("#/" + a.dataset.nav)));
+  const section = h.startsWith("#/device") || h === "#/" ? "devices" : h.slice(2).split("/")[0];
+  $$("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
   try {
     if (h.startsWith("#/device/")) await renderDevice(decodeURIComponent(h.slice(9)));
+    else if (h.startsWith("#/groups")) await renderGroups();
     else if (h.startsWith("#/blocker")) await renderBlocker();
+    else if (h.startsWith("#/health")) { await renderHealth(); refreshTimer = setInterval(() => $("#modal").classList.contains("hidden") && renderHealth(), 60000); }
     else if (h.startsWith("#/settings")) await renderSettings();
     else { await renderDevices(); refreshTimer = setInterval(() => { if (!$("#modal").classList.contains("hidden")) return;
       if (document.activeElement && document.activeElement.id === "q") return; renderDevices(); }, 30000); }
   } catch (e) { if (e.message !== "login") view.innerHTML = `<div class="alert">${esc(e.message)}</div>`; }
 }
 window.addEventListener("hashchange", route);
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); window._installPrompt = e; const b = $("#install"); if (b) b.style.display = ""; });
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
 (async () => {
   const me = await fetch("/api/me").then(r => r.json()).catch(() => ({ logged_in: true }));
   if (!me.logged_in) showLogin(); else route();

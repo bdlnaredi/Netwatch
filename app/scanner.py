@@ -4,13 +4,17 @@ import logging
 import threading
 import time
 
-from . import db
+import ipaddress
+import socket
+
+from . import db, notify
 from .netinfo import detect
 
 log = logging.getLogger("netwatch.scanner")
 
 _vendors = {}
-STATE = {"last_scan": 0, "scanning": False, "error": "", "net": {}}
+STATE = {"last_scan": 0, "scanning": False, "error": "", "net": {}, "conflicts": []}
+_alerted_conflicts = set()
 _wake = threading.Event()
 
 
@@ -86,6 +90,10 @@ def upsert_seen(mac, ip, now, hostname=""):
         db.x("INSERT INTO devices(mac,ip,hostname,vendor,kind,first_seen,last_seen,online,missed) "
              "VALUES(?,?,?,?,?,?,?,0,0)", (mac, ip, hostname, vendor, guess_kind(vendor, hostname), now, now))
         dev = db.q1("SELECT * FROM devices WHERE mac=?", (mac,))
+        if db.get_setting("initial_scan_done") == "1":
+            label = hostname or (vendor if vendor and not is_private_mac(mac) else "Unknown device")
+            notify.send("new_device", "🆕 New device on your Wi-Fi",
+                        f"{label}\nIP {ip or '?'} · MAC {mac}\nOpen NetWatch to name it or block it.")
     return dev
 
 
@@ -100,19 +108,70 @@ def record_scan(found, now, interval, offline_after):
             add = min(max(now - (dev["last_seen"] or now), 0), grace)
         else:
             db.x("INSERT INTO sessions(mac,start,end) VALUES(?,?,NULL)", (mac, now))
+            if dev.get("watch"):
+                notify.send("offline", "✅ Device back online", f"{display(dev)} is connected again.")
         db.x("UPDATE devices SET ip=?, last_seen=?, online=1, missed=0 WHERE mac=?", (ip, now, mac))
         if add:
             db.x("INSERT INTO presence(mac,day,minutes) VALUES(?,?,?) "
                  "ON CONFLICT(mac,day) DO UPDATE SET minutes=minutes+excluded.minutes", (mac, day, add / 60))
-    for dev in db.q("SELECT mac,missed,last_seen FROM devices WHERE online=1"):
+    for dev in db.q("SELECT * FROM devices WHERE online=1"):
         if dev["mac"] in found:
             continue
         missed = dev["missed"] + 1
         if missed >= offline_after:
             db.x("UPDATE devices SET online=0, missed=0 WHERE mac=?", (dev["mac"],))
             db.x("UPDATE sessions SET end=? WHERE mac=? AND end IS NULL", (dev["last_seen"], dev["mac"]))
+            if dev.get("watch"):
+                notify.send("offline", "⚠️ Device went offline",
+                            f"{display(dev)} ({dev['ip']}) left the network at "
+                            f"{time.strftime('%H:%M', time.localtime(dev['last_seen']))}.")
         else:
             db.x("UPDATE devices SET missed=? WHERE mac=?", (missed, dev["mac"]))
+
+
+def display(dev):
+    return dev.get("name") or dev.get("hostname") or dev.get("vendor") or dev.get("mac")
+
+
+def check_conflicts(answers, net):
+    """answers: list of (ip, mac). Two different devices answering for one IP = conflict."""
+    by_ip = {}
+    for ip, mac in answers:
+        by_ip.setdefault(ip, set()).add(mac)
+    conflicts = [{"ip": ip, "macs": sorted(macs)} for ip, macs in by_ip.items() if len(macs) > 1]
+    STATE["conflicts"] = conflicts
+    for c in conflicts:
+        key = (c["ip"], tuple(c["macs"]), db.today())
+        if key in _alerted_conflicts:
+            continue
+        _alerted_conflicts.add(key)
+        names = []
+        for m in c["macs"]:
+            d = db.q1("SELECT * FROM devices WHERE mac=?", (m,))
+            names.append(display(d) if d else m)
+        notify.send("ip_conflict", "⚠️ IP address conflict",
+                    f"{len(names)} devices are using {c['ip']}: {', '.join(names)}. "
+                    "One of them may lose its connection. Restart one of them or give it a different fixed IP.")
+
+
+def wake(mac):
+    """Send a Wake-on-LAN magic packet."""
+    raw = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    if len(raw) != 6:
+        raise ValueError("Bad MAC address")
+    packet = b"\xff" * 6 + raw * 16
+    targets = {"255.255.255.255"}
+    subnet = STATE.get("net", {}).get("subnet")
+    if subnet:
+        targets.add(str(ipaddress.ip_network(subnet, strict=False).broadcast_address))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        for t in targets:
+            for port in (9, 7):
+                s.sendto(packet, (t, port))
+    finally:
+        s.close()
 
 
 def arp_sweep(net):
@@ -120,9 +179,11 @@ def arp_sweep(net):
     conf.verb = 0
     ans, _ = srp(Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=net["subnet"]),
                  iface=net["interface"], timeout=2, retry=1, inter=0.002)
-    found = {}
+    found, answers = {}, []
     for _, r in ans:
         found[r[ARP].hwsrc.lower()] = r[ARP].psrc
+        answers.append((r[ARP].psrc, r[ARP].hwsrc.lower()))
+    check_conflicts(answers, net)
     return found
 
 
@@ -147,6 +208,11 @@ def scan_once():
                 db.x("UPDATE devices SET hostname=? WHERE mac=?", (name, dev["mac"]))
         if net["mac"]:
             db.x("UPDATE devices SET kind='server' WHERE mac=? AND kind='other'", (net["mac"],))
+        if db.get_setting("initial_scan_done") != "1":
+            db.set_setting("initial_scan_done", "1")
+            db.x("UPDATE devices SET known=1")  # everything there on day one is yours
+        from . import blocker
+        blocker.BLOCKER.refresh_devices()  # time limits use the new online minutes
         STATE["error"] = ""
     except PermissionError:
         STATE["error"] = "No permission to scan. Run with Network Type: host and add --cap-add=NET_RAW --cap-add=NET_ADMIN."

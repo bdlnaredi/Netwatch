@@ -1,4 +1,4 @@
-"""Website blocker: block rules, block lists, and the DNS server that applies them.
+"""Website blocker: rules, block lists, pause, time limits, SafeSearch, and the DNS server.
 
 Privacy: this module never records which sites a device asks for. It only keeps
 daily totals of how many requests were answered and how many were blocked.
@@ -6,7 +6,6 @@ daily totals of how many requests were answered and how many were blocked.
 import logging
 import os
 import re
-import socket
 import threading
 import time
 import urllib.request
@@ -19,6 +18,25 @@ LIST_DIR = os.path.join(db.DATA_DIR, "lists")
 DOMAIN_RE = re.compile(r"^(?:\*\.)?[a-z0-9_]([a-z0-9_-]{0,62}\.)*[a-z0-9_-]{1,63}\.?$")
 
 STATE = {"dns_running": False, "dns_error": "", "bind": ""}
+
+# SafeSearch: point search sites at their "safe" addresses.
+GOOGLE_RE = re.compile(r"^(www\.)?google\.(com|co\.in|co\.uk|com\.au|ca|de|fr|ae|com\.sg|co\.jp)$")
+YOUTUBE_HOSTS = {"www.youtube.com", "m.youtube.com", "youtube.com", "youtubei.googleapis.com",
+                 "youtube.googleapis.com", "www.youtube-nocookie.com", "music.youtube.com"}
+BING_HOSTS = {"www.bing.com", "bing.com"}
+DDG_HOSTS = {"duckduckgo.com", "www.duckduckgo.com"}
+
+
+def safesearch_target(name):
+    if GOOGLE_RE.match(name):
+        return "forcesafesearch.google.com"
+    if name in YOUTUBE_HOSTS:
+        return "restrict.youtube.com"
+    if name in BING_HOSTS:
+        return "strict.bing.com"
+    if name in DDG_HOSTS:
+        return "safe.duckduckgo.com"
+    return None
 
 
 def clean_domain(text):
@@ -43,8 +61,7 @@ def parse_list(text):
         if not line or line.startswith("!"):
             continue
         if line.startswith("||"):
-            line = line[2:].split("^")[0]
-            dom = line
+            dom = line[2:].split("^")[0]
         else:
             parts = line.split()
             dom = parts[1] if len(parts) >= 2 and parts[0] in ("0.0.0.0", "127.0.0.1", "::", "::1") else parts[0]
@@ -74,13 +91,19 @@ def in_window(rule, now=None):
     return False
 
 
+def paused(until, now=None):
+    return until == -1 or (until or 0) > (now or time.time())
+
+
 class Blocker:
     def __init__(self):
         self.lock = threading.RLock()
         self.rules = []
         self.lists = []  # (devices, set_of_domains)
         self.ip_mac = {}
-        self.ip_mac_time = 0
+        self.dev = {}     # mac -> {group_id, pause_until, limit_minutes, today}
+        self.groups = {}  # id -> {pause_until, limit_minutes}
+        self.dev_time = 0
 
     def reload(self):
         rules = []
@@ -95,16 +118,59 @@ class Blocker:
                     lists.append((db.parse_devices(l["devices"]), set(f.read().split())))
         with self.lock:
             self.rules, self.lists = rules, lists
+        self.refresh_devices()
+
+    def refresh_devices(self):
+        today = {r["mac"]: r["minutes"] for r in db.q("SELECT mac, minutes FROM presence WHERE day=?", (db.today(),))}
+        devs = db.q("SELECT mac, ip, group_id, pause_until, limit_minutes FROM devices")
+        groups = {g["id"]: g for g in db.q("SELECT id, pause_until, limit_minutes FROM groups")}
+        with self.lock:
+            self.ip_mac = {d["ip"]: d["mac"] for d in devs if d["ip"]}
+            self.dev = {d["mac"]: dict(d, today=today.get(d["mac"], 0)) for d in devs}
+            self.groups = groups
+            self.dev_time = time.time()
+
+    def _fresh(self):
+        if time.time() - self.dev_time > 20:
+            self.refresh_devices()
 
     def mac_of(self, ip):
-        if time.time() - self.ip_mac_time > 20:
-            self.ip_mac = {d["ip"]: d["mac"] for d in db.q("SELECT ip,mac FROM devices WHERE ip!=''")}
-            self.ip_mac_time = time.time()
+        self._fresh()
         return self.ip_mac.get(ip)
 
-    @staticmethod
-    def applies(devices, mac):
-        return devices == "*" or (mac is not None and mac in devices)
+    def applies(self, devices, mac):
+        if devices == "*":
+            return True
+        if mac is None:
+            return False
+        if mac in devices:
+            return True
+        gid = (self.dev.get(mac) or {}).get("group_id")
+        return bool(gid) and f"group:{gid}" in devices
+
+    def limit_for(self, mac):
+        d = self.dev.get(mac) or {}
+        if d.get("limit_minutes"):
+            return d["limit_minutes"]
+        g = self.groups.get(d.get("group_id") or 0) or {}
+        return g.get("limit_minutes") or 0
+
+    def device_block_reason(self, mac, now=None):
+        """'paused', 'limit' or None: whole-internet blocks for one device."""
+        if not mac:
+            return None
+        self._fresh()
+        d = self.dev.get(mac)
+        if not d:
+            return None
+        now = now or time.time()
+        g = self.groups.get(d.get("group_id") or 0) or {}
+        if paused(d.get("pause_until"), now) or paused(g.get("pause_until"), now):
+            return "paused"
+        lim = self.limit_for(mac)
+        if lim and d.get("today", 0) >= lim:
+            return "limit"
+        return None
 
     def is_blocked(self, qname, client_ip):
         name = qname.lower().rstrip(".")
@@ -112,6 +178,8 @@ class Blocker:
         suffixes = {".".join(labels[i:]) for i in range(len(labels))}
         mac = self.mac_of(client_ip)
         now = time.time()
+        if self.device_block_reason(mac, now):
+            return True
         with self.lock:
             rules, lists = self.rules, self.lists
         for r in rules:
@@ -127,6 +195,19 @@ class Blocker:
                 return True
         return False
 
+    def safesearch(self, qname, client_ip):
+        name = qname.lower().rstrip(".")
+        target = safesearch_target(name)
+        if not target:
+            return None
+        mac = self.mac_of(client_ip)
+        with self.lock:
+            rules = self.rules
+        for r in rules:
+            if r["action"] == "safesearch" and self.applies(r["devices"], mac) and in_window(r):
+                return target
+        return None
+
 
 BLOCKER = Blocker()
 
@@ -134,7 +215,7 @@ BLOCKER = Blocker()
 def update_list(lst):
     os.makedirs(LIST_DIR, exist_ok=True)
     try:
-        req = urllib.request.Request(lst["url"], headers={"User-Agent": "NetWatch/1.0"})
+        req = urllib.request.Request(lst["url"], headers={"User-Agent": "NetWatch/1.1"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             text = resp.read().decode("utf-8", errors="ignore")
         domains = parse_list(text)
@@ -199,8 +280,40 @@ class Resolver:
         ups = [u.strip() for u in (db.get_setting("upstream_dns") or "1.1.1.1").split(",") if u.strip()]
         return ups or ["1.1.1.1"]
 
+    def forward(self, qname, qtype, request_id):
+        """Ask an upstream server (with a small cache). Returns a DNSRecord or None."""
+        from dnslib import DNSRecord, DNSQuestion, RCODE
+        key = (qname.lower(), qtype)
+        now = time.time()
+        with self.cache_lock:
+            hit = self.cache.get(key)
+        if hit and hit[0] > now:
+            reply = DNSRecord.parse(hit[1])
+            reply.header.id = request_id
+            return reply
+        question = DNSRecord(q=DNSQuestion(qname, qtype))
+        question.header.id = request_id
+        question.header.rd = 1
+        for up in self.upstreams(qname):
+            try:
+                reply = DNSRecord.parse(question.send(up, 53, timeout=2.5))
+                if reply.header.tc:
+                    reply = DNSRecord.parse(question.send(up, 53, tcp=True, timeout=3))
+                ttls = [rr.ttl for rr in reply.rr] or [30]
+                ttl = max(10, min(min(ttls), 300))
+                if reply.header.rcode in (RCODE.NOERROR, RCODE.NXDOMAIN):
+                    with self.cache_lock:
+                        if len(self.cache) > 8000:
+                            self.cache.clear()
+                        self.cache[key] = (now + ttl, reply.pack())
+                reply.header.id = request_id
+                return reply
+            except Exception:
+                continue
+        return None
+
     def resolve(self, request, handler):
-        from dnslib import QTYPE, RR, A, AAAA, DNSRecord, RCODE
+        from dnslib import QTYPE, RR, A, AAAA, CNAME, RCODE
         qname = str(request.q.qname)
         qtype = request.q.qtype
         client = handler.client_address[0]
@@ -213,34 +326,24 @@ class Resolver:
                 reply.add_answer(RR(qname, QTYPE.AAAA, rdata=AAAA("::"), ttl=60))
             return reply
         _count(False)
-        key = (qname.lower(), qtype)
-        now = time.time()
-        with self.cache_lock:
-            hit = self.cache.get(key)
-        if hit and hit[0] > now:
-            reply = DNSRecord.parse(hit[1])
-            reply.header.id = request.header.id
-            return reply
-        data = request.pack()
-        for up in self.upstreams(qname):
-            try:
-                raw = DNSRecord.parse(data).send(up, 53, timeout=2.5)
-                reply = DNSRecord.parse(raw)
-                if reply.header.tc:
-                    reply = DNSRecord.parse(DNSRecord.parse(data).send(up, 53, tcp=True, timeout=3))
-                ttls = [rr.ttl for rr in reply.rr] or [30]
-                ttl = max(10, min(min(ttls), 300))
-                if reply.header.rcode in (RCODE.NOERROR, RCODE.NXDOMAIN):
-                    with self.cache_lock:
-                        if len(self.cache) > 8000:
-                            self.cache.clear()
-                        self.cache[key] = (now + ttl, reply.pack())
-                reply.header.id = request.header.id
+        target = BLOCKER.safesearch(qname, client) if qtype in (QTYPE.A, QTYPE.AAAA, QTYPE.HTTPS) else None
+        if target:
+            reply = request.reply()
+            if qtype == QTYPE.HTTPS:  # no shortcuts that skip SafeSearch
                 return reply
-            except Exception:
-                continue
-        reply = request.reply()
-        reply.header.rcode = RCODE.SERVFAIL
+            reply.add_answer(RR(qname, QTYPE.CNAME, rdata=CNAME(target + "."), ttl=300))
+            up = self.forward(target, qtype, request.header.id)
+            if up:
+                for rr in up.rr:
+                    reply.add_answer(rr)
+            return reply
+        reply = self.forward(qname, qtype, request.header.id)
+        if reply is None:
+            reply = request.reply()
+            reply.header.rcode = RCODE.SERVFAIL
+            return reply
+        # Keep the client's original question flags (e.g. recursion desired).
+        reply.header.rd = request.header.rd
         return reply
 
 

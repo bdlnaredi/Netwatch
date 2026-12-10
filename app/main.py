@@ -9,15 +9,15 @@ import threading
 import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response as RawResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import blocker, db, scanner
+from . import blocker, db, export, health, notify, scanner
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -93,6 +93,10 @@ def status():
         "devices_new": counts["new"] or 0,
         "today": t,
         "history": list(reversed(week)),
+        "conflicts": scanner.STATE.get("conflicts", []),
+        "internet": {k: health.STATE[k] for k in ("online", "since", "internet_ms", "router_ms")},
+        "alerts_configured": notify.configured(),
+        "password_required": bool(ADMIN_PASSWORD),
     }
 
 
@@ -104,8 +108,21 @@ def scan_now():
 
 # ----------------------------------------------------------------- devices
 
-def _device_out(d, today_minutes):
+def _groups():
+    return {g["id"]: g for g in db.q("SELECT * FROM groups")}
+
+
+def _device_out(d, today_minutes, groups=None):
     d = dict(d)
+    groups = groups if groups is not None else _groups()
+    g = groups.get(d.get("group_id") or 0)
+    d["group_name"] = g["name"] if g else ""
+    d["group_icon"] = g["icon"] if g else ""
+    d["effective_limit"] = d.get("limit_minutes") or (g["limit_minutes"] if g else 0) or 0
+    d["blocked_reason"] = blocker.BLOCKER.device_block_reason(d["mac"])
+    pu = d.get("pause_until") or 0
+    gpu = (g or {}).get("pause_until") or 0
+    d["paused_until"] = -1 if -1 in (pu, gpu) else max(pu, gpu) if max(pu, gpu) > time.time() else 0
     private = scanner.is_private_mac(d["mac"])
     fallback = f"Unknown device (.{d['ip'].split('.')[-1]})" if d.get("ip") else "Unknown device"
     d["display_name"] = d["name"] or d["hostname"] or (d["vendor"] if d["vendor"] and not private else fallback)
@@ -118,7 +135,9 @@ def _device_out(d, today_minutes):
 def devices():
     tm = {r["mac"]: r["minutes"] for r in db.q("SELECT mac, minutes FROM presence WHERE day=?", (db.today(),))}
     rows = db.q("SELECT * FROM devices ORDER BY online DESC, known ASC, last_seen DESC")
-    return [_device_out(d, tm) for d in rows]
+    blocker.BLOCKER.refresh_devices()
+    groups = _groups()
+    return [_device_out(d, tm, groups) for d in rows]
 
 
 @app.get("/api/devices/{mac}")
@@ -138,11 +157,16 @@ def device(mac: str):
         s["duration"] = ((s["end"] or now) - s["start"])
         s["active"] = s["end"] is None
     tm = {mac: days[-1]["minutes"]}
+    blocker.BLOCKER.refresh_devices()
     out = _device_out(d, tm)
     out["days"] = days
     out["sessions"] = sessions
-    out["rules"] = [r for r in db.q("SELECT * FROM rules ORDER BY id")
-                    if db.parse_devices(r["devices"]) == "*" or mac in db.parse_devices(r["devices"])]
+    out["rules"] = []
+    for r in db.q("SELECT * FROM rules ORDER BY id"):
+        r["devices"] = db.parse_devices(r["devices"])
+        if blocker.BLOCKER.applies(r["devices"], mac):
+            r["active_now"] = bool(r["enabled"]) and blocker.in_window(r)
+            out["rules"].append(r)
     month = db.q1("SELECT SUM(minutes) m FROM presence WHERE mac=? AND day>=?",
                   (mac, time.strftime("%Y-%m-%d", time.localtime(now - 29 * 86400))))
     out["month_minutes"] = round(month["m"] or 0, 1)
@@ -154,6 +178,9 @@ class DeviceEdit(BaseModel):
     kind: str | None = None
     notes: str | None = None
     known: bool | None = None
+    group_id: int | None = None
+    watch: bool | None = None
+    limit_minutes: int | None = None
 
 
 @app.patch("/api/devices/{mac}")
@@ -167,6 +194,101 @@ def edit_device(mac: str, body: DeviceEdit):
             db.x(f"UPDATE devices SET {field}=? WHERE mac=?", (v.strip()[:80], mac))
     if body.known is not None:
         db.x("UPDATE devices SET known=? WHERE mac=?", (1 if body.known else 0, mac))
+    if body.group_id is not None:
+        db.x("UPDATE devices SET group_id=? WHERE mac=?", (body.group_id or 0, mac))
+    if body.watch is not None:
+        db.x("UPDATE devices SET watch=? WHERE mac=?", (1 if body.watch else 0, mac))
+    if body.limit_minutes is not None:
+        db.x("UPDATE devices SET limit_minutes=? WHERE mac=?", (max(0, min(body.limit_minutes, 1440)), mac))
+    blocker.BLOCKER.refresh_devices()
+    return {"ok": True}
+
+
+class PauseIn(BaseModel):
+    minutes: int | None = None  # None = until turned back on, 0 = resume
+
+
+def _pause_value(body: PauseIn):
+    if body.minutes is None:
+        return -1
+    if body.minutes <= 0:
+        return 0
+    return time.time() + min(body.minutes, 7 * 1440) * 60
+
+
+@app.post("/api/devices/{mac}/pause")
+def pause_device(mac: str, body: PauseIn):
+    db.x("UPDATE devices SET pause_until=? WHERE mac=?", (_pause_value(body), mac.lower()))
+    blocker.BLOCKER.refresh_devices()
+    return {"ok": True}
+
+
+@app.post("/api/devices/{mac}/wake")
+def wake_device(mac: str):
+    try:
+        scanner.wake(mac.lower())
+    except Exception as e:
+        raise HTTPException(400, f"Could not send: {e}")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ groups
+
+class GroupIn(BaseModel):
+    name: str
+    icon: str = "👪"
+    limit_minutes: int = 0
+
+
+@app.get("/api/groups")
+def groups():
+    out = db.q("SELECT * FROM groups ORDER BY name")
+    counts = {r["group_id"]: r for r in db.q("SELECT group_id, COUNT(*) n, SUM(online) o FROM devices GROUP BY group_id")}
+    now = time.time()
+    for g in out:
+        c = counts.get(g["id"]) or {}
+        g["devices"] = c.get("n", 0)
+        g["online"] = c.get("o", 0) or 0
+        g["paused"] = blocker.paused(g["pause_until"], now)
+    return out
+
+
+@app.post("/api/groups")
+def add_group(body: GroupIn):
+    if not body.name.strip():
+        raise HTTPException(400, "Give the group a name")
+    gid = db.x("INSERT INTO groups(name,icon,limit_minutes) VALUES(?,?,?)",
+               (body.name.strip()[:40], body.icon[:4] or "👪", max(0, min(body.limit_minutes, 1440))))
+    return {"id": gid}
+
+
+@app.put("/api/groups/{gid}")
+def edit_group(gid: int, body: GroupIn):
+    db.x("UPDATE groups SET name=?, icon=?, limit_minutes=? WHERE id=?",
+         (body.name.strip()[:40], body.icon[:4] or "👪", max(0, min(body.limit_minutes, 1440)), gid))
+    blocker.BLOCKER.refresh_devices()
+    return {"ok": True}
+
+
+@app.delete("/api/groups/{gid}")
+def delete_group(gid: int):
+    db.x("DELETE FROM groups WHERE id=?", (gid,))
+    db.x("UPDATE devices SET group_id=0 WHERE group_id=?", (gid,))
+    tag = f"group:{gid}"
+    for table in ("rules", "lists"):
+        for r in db.q(f"SELECT id, devices FROM {table}"):
+            devs = db.parse_devices(r["devices"])
+            if devs != "*" and tag in devs:
+                devs = [d for d in devs if d != tag]
+                db.x(f"UPDATE {table} SET devices=? WHERE id=?", (json.dumps(devs) if devs else "[]", r["id"]))
+    blocker.BLOCKER.reload()
+    return {"ok": True}
+
+
+@app.post("/api/groups/{gid}/pause")
+def pause_group(gid: int, body: PauseIn):
+    db.x("UPDATE groups SET pause_until=? WHERE id=?", (_pause_value(body), gid))
+    blocker.BLOCKER.refresh_devices()
     return {"ok": True}
 
 
@@ -198,18 +320,22 @@ class RuleIn(BaseModel):
 
 
 def _check_rule(body: RuleIn):
+    if body.action == "safesearch":
+        body.domain = "safesearch"
     domain = "*" if body.domain.strip() == "*" else blocker.clean_domain(body.domain)
-    if not blocker.valid_domain(domain):
+    if body.action != "safesearch" and not blocker.valid_domain(domain):
         raise HTTPException(400, "That doesn't look like a website address. Try something like youtube.com")
-    if body.action not in ("block", "allow"):
-        raise HTTPException(400, "Action must be block or allow")
+    if body.action not in ("block", "allow", "safesearch"):
+        raise HTTPException(400, "Action must be block, allow or safesearch")
     if body.action == "allow" and domain == "*":
         raise HTTPException(400, "Use a specific website for allow rules")
     for t in (body.start_time, body.end_time):
         if t and not (len(t) == 5 and t[2] == ":" and t[:2].isdigit() and t[3:].isdigit()):
             raise HTTPException(400, "Times must look like 21:30")
     days = "".join(sorted(set(c for c in body.days if c in "0123456"))) or "0123456"
-    devices = "*" if body.devices == "*" or not body.devices else json.dumps([m.lower() for m in body.devices])
+    if body.devices != "*" and not body.devices:
+        raise HTTPException(400, "Pick at least one device or group")
+    devices = "*" if body.devices == "*" else json.dumps([m.lower() for m in body.devices])
     return domain, devices, days
 
 
@@ -320,7 +446,9 @@ def refresh():
 
 # ---------------------------------------------------------------- settings
 
-SETTING_KEYS = {"upstream_dns", "scan_interval", "offline_after", "dns_enabled"}
+SETTING_KEYS = {"upstream_dns", "scan_interval", "offline_after", "dns_enabled", "telegram_token", "telegram_chat",
+                "ntfy_url", "alert_new_device", "alert_internet", "alert_offline", "alert_ip_conflict",
+                "alert_speed_below", "speedtest_hours"}
 
 
 @app.get("/api/settings")
@@ -338,11 +466,100 @@ def put_settings(body: dict):
             raise HTTPException(400, "Scan interval must be between 15 and 3600 seconds")
         if k == "offline_after" and not (v.isdigit() and 1 <= int(v) <= 30):
             raise HTTPException(400, "Offline after must be between 1 and 30 missed scans")
+        if k in ("alert_speed_below", "speedtest_hours"):
+            try:
+                if not 0 <= float(v or 0) <= 10000:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(400, "Enter a number")
+        if k == "ntfy_url" and v and not v.startswith(("http://", "https://")):
+            raise HTTPException(400, "The ntfy link must start with https:// (e.g. https://ntfy.sh/my-topic)")
         db.set_setting(k, v)
     return {"ok": True, "note": "Turning the blocker on or off takes effect after restarting the container."}
 
 
+@app.post("/api/notify/test")
+def notify_test():
+    if not notify.configured():
+        raise HTTPException(400, "Add Telegram or ntfy details first, then save")
+    res = notify.send_now("🔔 NetWatch test", "Alerts are working.")
+    errors = [f"{ch}: {err}" for ch, err in res if err]
+    if errors:
+        raise HTTPException(400, "Failed — " + "; ".join(errors))
+    return {"ok": True, "sent": [ch for ch, _ in res]}
+
+
+# ------------------------------------------------------------------ health
+
+@app.get("/api/health")
+def get_health():
+    now = time.time()
+    samples = db.q("SELECT ts, ok, internet_ms, router_ms FROM health WHERE ts>? ORDER BY ts", (now - 86400,))
+    # One point per 10 minutes for the chart.
+    buckets = {}
+    for smp in samples:
+        b = int(smp["ts"] // 600) * 600
+        cur = buckets.setdefault(b, {"ts": b, "ok": 1, "ms": [], "rms": []})
+        cur["ok"] = min(cur["ok"], smp["ok"])
+        if smp["internet_ms"] is not None:
+            cur["ms"].append(smp["internet_ms"])
+        if smp["router_ms"] is not None:
+            cur["rms"].append(smp["router_ms"])
+    chart = [{"ts": b["ts"], "ok": b["ok"], "ms": round(sorted(b["ms"])[len(b["ms"]) // 2], 1) if b["ms"] else None,
+              "router_ms": round(sorted(b["rms"])[len(b["rms"]) // 2], 1) if b["rms"] else None}
+             for b in sorted(buckets.values(), key=lambda x: x["ts"])]
+    outages = db.q("SELECT * FROM outages ORDER BY start DESC LIMIT 30")
+    for o in outages:
+        o["duration"] = (o["end"] or now) - o["start"]
+    week = db.q1("SELECT COUNT(*) n FROM outages WHERE start>?", (now - 7 * 86400,))["n"]
+    return {
+        "state": health.STATE,
+        "uptime": {"day": health.uptime(1), "week": health.uptime(7), "month": health.uptime(30)},
+        "outages": outages,
+        "outages_week": week,
+        "chart": chart,
+        "speedtests": list(reversed(db.q("SELECT * FROM speedtests ORDER BY ts DESC LIMIT 40"))),
+    }
+
+
+@app.post("/api/speedtest")
+def speedtest():
+    if health.STATE["speedtest_running"]:
+        return {"ok": True, "running": True}
+    threading.Thread(target=health.run_speedtest, daemon=True).start()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ export
+
+@app.get("/api/export.xlsx")
+def export_xlsx():
+    name = f"NetWatch {time.strftime('%Y-%m-%d')}.xlsx"
+    return RawResponse(export.to_xlsx(),
+                       media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/export/{name}.csv")
+def export_csv(name: str):
+    if name not in export.CSV_NAMES:
+        raise HTTPException(404, "Unknown export")
+    return RawResponse(export.to_csv(name), media_type="text/csv; charset=utf-8",
+                       headers={"Content-Disposition": f'attachment; filename="netwatch-{name}.csv"'})
+
+
 # ------------------------------------------------------------------ static
+
+@app.get("/sw.js")
+def service_worker():
+    return FileResponse(os.path.join(STATIC, "sw.js"), media_type="application/javascript",
+                        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return FileResponse(os.path.join(STATIC, "manifest.webmanifest"), media_type="application/manifest+json")
+
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -361,3 +578,4 @@ def startup():
         return
     scanner.start()
     blocker.start_dns()
+    health.start()
