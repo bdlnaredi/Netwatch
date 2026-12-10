@@ -54,6 +54,9 @@ def seed():
     db.x("INSERT INTO rules(action,domain,devices,days,enabled,created) VALUES('block','bet365.com','*','0123456',1,?)",
          (now,))
     db.x("UPDATE lists SET enabled=1, count=81234, last_update=? WHERE id=1", (now,))
+    os.makedirs(blocker_dir(), exist_ok=True)
+    with open(os.path.join(blocker_dir(), "1.txt"), "w") as f:
+        f.write("\n".join(sorted(f"ads{i}.example-{c}.com" for i in range(400) for c in "abc") + ["instagram-ads.net", "doubleclick.net"]))
     for d in range(14):
         day = time.strftime("%Y-%m-%d", time.localtime(now - d * 86400))
         q = random.randint(15000, 30000)
@@ -81,6 +84,11 @@ def seed():
         ts = now - i * 60
         db.x("INSERT INTO health(ts,ok,internet_ms,router_ms) VALUES(?,?,?,?)",
              (ts, 1, random.uniform(12, 30) + (40 if 600 < i < 640 else 0), random.uniform(0.6, 2)))
+
+
+def blocker_dir():
+    from . import blocker
+    return blocker.LIST_DIR
 
 
 def fake_speedtest():

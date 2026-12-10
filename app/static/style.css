@@ -202,3 +202,16 @@ a.btn.primary { color: #fff; }
   background: #000; color: #fff; font-size: 12px; padding: 3px 7px; border-radius: 6px; white-space: nowrap; z-index: 2; }
 .sub-h { font-size: 15px; margin: 16px 0 10px; }
 pre.report { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; max-height: 260px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+/* block list catalog & viewer */
+.catalog { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
+.cat-item { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel2); }
+.cat-info { min-width: 0; }
+.cat-info > div { margin-bottom: 3px; }
+.list-links a { color: var(--accent2); }
+.linkbtn { background: none; border: 0; color: var(--accent2); cursor: pointer; padding: 0; font: inherit; }
+.linkbtn:hover { text-decoration: underline; }
+.modal-box.wide { max-width: 720px; }
+.lv-list { max-height: 50vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; column-count: 2; column-gap: 20px; }
+.lv-list div { padding: 2px 0; break-inside: avoid; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) { .lv-list { column-count: 1; } .catalog { grid-template-columns: 1fr; } }
+.cat-item .btn, .cat-item .badge { white-space: nowrap; flex: none; }

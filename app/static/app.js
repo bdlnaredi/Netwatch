@@ -95,7 +95,7 @@ function blockBadge(d) {
 }
 
 function closeModal() { $("#modal").classList.add("hidden"); }
-function openModal(html) { $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden"); }
+function openModal(html) { $("#modal-box").classList.remove("wide"); $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden"); }
 $("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
 
 async function loadBasics() {
@@ -475,7 +475,7 @@ function ruleForm(rule, after) {
 }
 
 async function renderBlocker() {
-  const [st, rules, lists] = await Promise.all([api("/status"), api("/rules"), api("/lists"), loadBasics()]);
+  const [st, rules, lists, cat] = await Promise.all([api("/status"), api("/rules"), api("/lists"), api("/lists/catalog"), loadBasics()]);
   rulesCache = rules;
   const dns = st.dns || {};
   const hist = st.history || [];
@@ -496,11 +496,25 @@ async function renderBlocker() {
     <div class="panel"><div class="row spread"><h2>Block lists</h2><div class="row"><button class="btn small" id="refresh">↻ Update lists</button><button class="btn small" id="addlist">+ Add list</button></div></div>
       <p class="muted" style="margin-top:0">Ready-made lists kept up to date by the community. They update every day. Malware and Scams are good to turn on for everyone, especially older family members.</p>
       <table><tr><th>List</th><th>Sites</th><th class="hide-sm">For</th><th>On</th><th></th></tr>
-      ${lists.map(l => `<tr><td><b>${esc(l.name)}</b>${l.error ? `<div style="color:var(--red);font-size:12px">${esc(l.error)}</div>` : ""}</td>
-        <td>${l.count ? l.count.toLocaleString() : (l.enabled ? "loading…" : "—")}</td>
+      ${lists.map(l => `<tr><td>${l.homepage ? `<a href="${esc(l.homepage)}" target="_blank" rel="noopener"><b>${esc(l.name)}</b> ↗</a>` : `<b>${esc(l.name)}</b>`}
+          <div class="muted small list-links"><a href="${esc(l.url)}" target="_blank" rel="noopener">source file</a>${l.last_update ? " · updated " + ago(l.last_update) : ""}</div>
+          ${l.error ? `<div style="color:var(--red);font-size:12px">${esc(l.error)}</div>` : ""}</td>
+        <td>${l.count ? `<button class="linkbtn" data-lview="${l.id}">${l.count.toLocaleString()} sites</button>` : (l.enabled ? "loading…" : "—")}</td>
         <td class="hide-sm">${forText(l.devices)} <button class="btn small" data-ldev="${l.id}">change</button></td>
         <td><label class="switch"><input type="checkbox" data-lon="${l.id}" ${l.enabled ? "checked" : ""}><span></span></label></td>
-        <td>${l.builtin ? "" : `<button class="btn small danger" data-ldel="${l.id}">✕</button>`}</td></tr>`).join("")}</table></div>
+        <td style="white-space:nowrap">${l.count ? `<button class="btn small" data-lview="${l.id}">View sites</button>` : ""}
+          ${l.builtin ? "" : `<button class="btn small danger" data-ldel="${l.id}">✕</button>`}</td></tr>`).join("")}</table></div>
+    <div class="panel"><h2>Add more block lists</h2>
+      <p class="muted" style="margin-top:0">Popular lists used with Pi-hole and AdGuard. Press <b>Add</b> and it downloads and switches on for all devices — use <b>change</b> above to limit it to certain devices or groups.
+        Start small: one ads list plus a malware list is plenty for most homes. Very big lists use more memory on the server.</p>
+      ${[...new Set(cat.map(c => c.category))].map(group => `<h3 class="sub-h">${esc(group)}</h3>
+        <div class="catalog">${cat.filter(c => c.category === group).map(c => `<div class="cat-item">
+          <div class="cat-info"><div><b>${esc(c.name)}</b> ${c.size ? `<span class="muted small">${esc(c.size)} sites</span>` : ""}</div>
+            <div class="muted small">${esc(c.description)}</div>
+            <div class="small list-links"><a href="${esc(c.homepage)}" target="_blank" rel="noopener">website ↗</a> · <a href="${esc(c.url)}" target="_blank" rel="noopener">list file</a></div></div>
+          ${c.added ? `<span class="badge alw">${c.enabled ? "ADDED" : "ADDED (OFF)"}</span>` : `<button class="btn small primary" data-cadd="${esc(c.url)}">+ Add</button>`}
+        </div>`).join("")}</div>`).join("")}
+    </div>
     <div class="panel"><h2>Test a website</h2><div class="row">
       <input type="text" id="t-domain" placeholder="e.g. youtube.com" class="grow">
       <select id="t-dev"><option value="">Any device</option>${devicesCache.map(d => `<option value="${esc(d.mac)}">${esc(d.display_name)}</option>`).join("")}</select>
@@ -522,6 +536,13 @@ async function renderBlocker() {
       catch (e) { toast(e.message); }
     };
   };
+  $$("[data-cadd]").forEach(b => b.onclick = async () => {
+    const c = cat.find(x => x.url === b.dataset.cadd);
+    b.disabled = true; b.textContent = "Adding…";
+    try { await api("/lists", { method: "POST", body: { name: c.name, url: c.url } }); toast(`${c.name} added — downloading`); setTimeout(renderBlocker, 4000); }
+    catch (e) { toast(e.message); b.disabled = false; b.textContent = "+ Add"; }
+  });
+  $$("[data-lview]").forEach(b => b.onclick = () => viewListSites(+b.dataset.lview));
   $$("[data-lon]").forEach(b => b.onchange = async () => {
     await api("/lists/" + b.dataset.lon, { method: "PATCH", body: { enabled: b.checked } });
     toast(b.checked ? "List on — downloading" : "List off"); setTimeout(renderBlocker, b.checked ? 5000 : 300);
@@ -643,6 +664,33 @@ function startGaugePolling() {
       else { $("#g-status").textContent = "Done."; setTimeout(renderHealth, 1500); }
     }
   }, 300);
+}
+
+// ------------------------------------------------------ list site viewer
+async function viewListSites(id) {
+  let offset = 0, q = "";
+  openModal(`<div class="row spread"><h2 id="lv-title" style="margin:0">Sites on this list</h2><button class="btn small" onclick="closeModal()">Close</button></div>
+    <div class="muted small" id="lv-links" style="margin:6px 0 12px"></div>
+    <input type="search" id="lv-q" placeholder="Search, e.g. instagram or .xyz" style="width:100%">
+    <div class="muted small" id="lv-count" style="margin:8px 0"></div>
+    <div id="lv-list" class="lv-list"></div>
+    <div class="row" style="justify-content:center;margin-top:10px"><button class="btn small" id="lv-more">Show more</button></div>`);
+  $("#modal-box").classList.add("wide");
+  const load = async (append) => {
+    const r = await api(`/lists/${id}/domains?q=${encodeURIComponent(q)}&offset=${offset}&limit=200`);
+    $("#lv-title").textContent = r.name;
+    $("#lv-links").innerHTML = `${r.homepage ? `<a href="${esc(r.homepage)}" target="_blank" rel="noopener">List website ↗</a> · ` : ""}<a href="${esc(r.url || "")}" target="_blank" rel="noopener">Original list file ↗</a>${r.updated ? " · downloaded " + ago(r.updated) : ""}`;
+    if (!r.downloaded) { $("#lv-list").innerHTML = `<div class="empty">Not downloaded yet. Turn the list on and wait a moment.</div>`; $("#lv-more").style.display = "none"; return; }
+    $("#lv-count").textContent = q ? `${r.matches.toLocaleString()} of ${r.total.toLocaleString()} sites match` : `${r.total.toLocaleString()} sites — subdomains of each are blocked too`;
+    const html = r.items.map(d => `<div class="mono">${esc(d)}</div>`).join("");
+    $("#lv-list").innerHTML = append ? $("#lv-list").innerHTML + html : (html || `<div class="empty">Nothing matches.</div>`);
+    offset += r.items.length;
+    $("#lv-more").style.display = offset < r.matches ? "" : "none";
+  };
+  let t;
+  $("#lv-q").oninput = e => { clearTimeout(t); t = setTimeout(() => { q = e.target.value; offset = 0; load(false); }, 250); };
+  $("#lv-more").onclick = () => load(true);
+  load(false);
 }
 
 // ---------------------------------------------------------------- health

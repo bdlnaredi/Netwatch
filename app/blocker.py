@@ -66,6 +66,8 @@ def parse_list(text):
             parts = line.split()
             dom = parts[1] if len(parts) >= 2 and parts[0] in ("0.0.0.0", "127.0.0.1", "::", "::1") else parts[0]
         dom = dom.lower().strip(".")
+        if dom.startswith("*."):
+            dom = dom[2:]
         if dom in ("localhost", "localhost.localdomain", "local", "broadcasthost", "0.0.0.0", "ip6-localhost"):
             continue
         if "." in dom and DOMAIN_RE.match(dom):

@@ -113,12 +113,17 @@ MIGRATIONS = [
     ("devices", "fixed_ip", "TEXT DEFAULT ''"),
 ]
 
+REPLACED_LISTS = [
+    ("https://urlhaus.abuse.ch/downloads/hostfile/",
+     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt", "Malware & threats"),
+]
+
 BUILTIN_LISTS = [
     ("Ads & trackers", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"),
     ("Adult sites", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts"),
     ("Gambling", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts"),
     ("Social media", "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts"),
-    ("Malware", "https://urlhaus.abuse.ch/downloads/hostfile/"),
+    ("Malware & threats", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt"),
     ("Scams & phishing", "https://phishing.army/download/phishing_army_blocklist.txt"),
 ]
 
@@ -164,6 +169,9 @@ def conn():
             cols = [r[1] for r in _conn.execute(f"PRAGMA table_info({table})").fetchall()]
             if col not in cols:
                 _conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # Lists whose links stopped working: move them to a maintained replacement.
+        for old, new, name in REPLACED_LISTS:
+            _conn.execute("UPDATE lists SET url=?, name=?, error='', last_update=0 WHERE url=?", (new, name, old))
         for name, url in BUILTIN_LISTS:
             if not _conn.execute("SELECT 1 FROM lists WHERE url=?", (url,)).fetchone():
                 _conn.execute("INSERT INTO lists(name,url,builtin) VALUES(?,?,1)", (name, url))

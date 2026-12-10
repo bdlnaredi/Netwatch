@@ -15,11 +15,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response as RawRespons
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import blocker, db, dhcp, export, health, notify, scanner, usage
+from . import blocker, catalog, db, dhcp, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -411,7 +411,37 @@ def lists():
     out = db.q("SELECT * FROM lists ORDER BY builtin DESC, id")
     for l in out:
         l["devices"] = db.parse_devices(l["devices"])
+        l["homepage"] = catalog.homepage_for(l["url"])
     return out
+
+
+@app.get("/api/lists/catalog")
+def list_catalog():
+    have = {l["url"]: l for l in db.q("SELECT id, url, enabled FROM lists")}
+    out = []
+    for c in catalog.CATALOG:
+        l = have.get(c["url"])
+        out.append(dict(c, added=bool(l), list_id=l["id"] if l else None, enabled=bool(l and l["enabled"])))
+    return out
+
+
+@app.get("/api/lists/{lid}/domains")
+def list_domains(lid: int, q: str = "", offset: int = 0, limit: int = 200):
+    """The sites a list blocks (as downloaded), with search."""
+    l = db.q1("SELECT * FROM lists WHERE id=?", (lid,))
+    if not l:
+        raise HTTPException(404, "List not found")
+    path = os.path.join(blocker.LIST_DIR, f"{lid}.txt")
+    if not os.path.exists(path):
+        return {"name": l["name"], "total": 0, "matches": 0, "items": [], "downloaded": False}
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        domains = f.read().split()
+    needle = q.strip().lower()
+    hits = [d for d in domains if needle in d] if needle else domains
+    limit = max(1, min(limit, 1000))
+    return {"name": l["name"], "url": l["url"], "homepage": catalog.homepage_for(l["url"]), "total": len(domains),
+            "matches": len(hits), "items": hits[offset:offset + limit], "downloaded": True,
+            "updated": l["last_update"]}
 
 
 class ListIn(BaseModel):
@@ -425,6 +455,8 @@ class ListIn(BaseModel):
 def add_list(body: ListIn):
     if not body.url or not body.url.startswith(("http://", "https://")):
         raise HTTPException(400, "Enter a link that starts with https://")
+    if db.q1("SELECT id FROM lists WHERE url=?", (body.url,)):
+        raise HTTPException(400, "That list is already added")
     lid = db.x("INSERT INTO lists(name,url,enabled) VALUES(?,?,1)", ((body.name or body.url)[:60], body.url))
     threading.Thread(target=blocker.refresh_lists, daemon=True).start()
     return {"id": lid}
@@ -449,6 +481,10 @@ def delete_list(lid: int):
     if l and l["builtin"]:
         raise HTTPException(400, "Built-in lists can be turned off but not deleted")
     db.x("DELETE FROM lists WHERE id=?", (lid,))
+    try:
+        os.remove(os.path.join(blocker.LIST_DIR, f"{lid}.txt"))
+    except FileNotFoundError:
+        pass
     blocker.BLOCKER.reload()
     return {"ok": True}
 
