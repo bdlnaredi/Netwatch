@@ -19,17 +19,23 @@ log = logging.getLogger("netwatch.zte")
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
-# Pages ("views") whose scripts hold the counters, and data scripts known on these firmwares.
-WAN_VIEWS = ["ethWanStatus", "ponWanStatus", "wanStatus", "internetStatus", "IPv46WanStatus"]
+# The router only answers a data request if the page ("view") that uses it was opened just
+# before, in the same session. So every data request below is preceded by its view.
+WAN_VIEWS = ["ethWanStatus", "ponWanStatus", "internetStatus", "wanStatus", "IPv46WanStatus"]
 LAN_VIEWS = ["localNetStatus"]
 WAN_TAGS = [
     "wan_internetstatus_lua.lua&TypeUplink=1&pageType=1",
     "wan_internetstatus_lua.lua&TypeUplink=2&pageType=1",
     "wan_internet_lua.lua&TypeUplink=1&pageType=1",
     "wan_internet_lua.lua&TypeUplink=2&pageType=1",
+    "eth_sfp_interface_status_lua.lua",
 ]
-LAN_TAGS = ["status_lan_info_lua.lua", "localnet_lan_info_lua.lua", "status_wlanap_info_lua.lua",
-            "wlan_wlanstatus_lua.lua", "localnet_status_lua.lua"]
+LAN_TAGS = ["status_lan_info_lua.lua", "localnet_lan_info_lua.lua", "lan_status_lua.lua",
+            "eth_interface_status_lua.lua", "status_ethernet_info_lua.lua",
+            "wlan_wlanstatus_lua.lua", "status_wlanap_info_lua.lua", "wlan_status_lua.lua",
+            "localnet_status_lua.lua"]
+TAG_RE = re.compile(r"([A-Za-z0-9_]+_lua)(\.lua)?((?:&[A-Za-z0-9_]+=[A-Za-z0-9_]+)*)")
+SCRIPT_RE = re.compile(r"""src\s*=\s*["']([^"']+\.js)""", re.I)
 SKIP_TAG = re.compile(r"(restart|reboot|reset|factory|upgrade|backup|restore|password|logout|set|del|add)", re.I)
 
 
@@ -149,6 +155,7 @@ class ZTERouter:
             res = {}
         if res.get("lockingTime", 0) and res.get("lockingTime") != 0:
             raise LockedError(f"The router has locked logins ({res.get('loginErrMsg') or 'too many wrong passwords'}).")
+        self.login_response = {k: v for k, v in res.items() if "token" not in k.lower() and "sess" not in k.lower()}
         if res.get("loginErrMsg"):
             raise LoginError(f"Router refused the login: {res['loginErrMsg']}")
         if res.get("login_need_refresh") is None and not res:
@@ -166,14 +173,38 @@ class ZTERouter:
         self.s.close()
         self.s = None
 
-    def view_tags(self, view):
-        """Open a page of the router UI and list the data scripts it uses."""
-        try:
-            html = self._get(f"/?_type=menuView&_tag={view}&Menu3Location=0&_={self._g()}").text
-        except requests.RequestException:
-            return []
-        tags = sorted(set(re.findall(r"([A-Za-z0-9_]+_lua\.lua(?:&[A-Za-z0-9_]+=[A-Za-z0-9_]+)*)", html)))
-        return [t for t in tags if not SKIP_TAG.search(t.split(".lua")[0])]
+    def open_view(self, view):
+        """Open a page of the router UI (needed right before asking for its data)."""
+        text = ""
+        for suffix in ("&Menu3Location=0", ""):
+            try:
+                text = self._get(f"/?_type=menuView&_tag={view}{suffix}&_={self._g()}").text
+            except requests.RequestException:
+                continue
+            if text.strip() and "SessionTimeout" not in text[:300]:
+                return text
+        return text
+
+    def view_tags(self, view, report):
+        """Open a page and list the data scripts it uses (also looking inside its .js files)."""
+        html = self.open_view(view)
+        info = {"length": len(html), "sample": re.sub(r"\s+", " ", html[:400])}
+        texts = [html]
+        scripts = [u for u in SCRIPT_RE.findall(html) if not u.startswith("http")][:6]
+        info["scripts"] = scripts
+        for src in scripts:
+            try:
+                texts.append(self._get(src if src.startswith("/") else "/" + src).text)
+            except requests.RequestException:
+                pass
+        tags = set()
+        for t in texts:
+            for name, _, params in TAG_RE.findall(t):
+                if not SKIP_TAG.search(name) and name not in ("menuView_lua",):
+                    tags.add(f"{name}.lua{params}")
+        info["tags"] = sorted(tags)
+        report.setdefault("views", {})[view] = info
+        return sorted(tags)
 
     def data(self, tag):
         r = self._get(f"/?_type=menuData&_tag={tag}&_={self._g()}")
@@ -184,32 +215,38 @@ class ZTERouter:
         return _flatten(root)
 
     def collect(self, views, known_tags, report):
-        """Open the views, fetch their data scripts, return {label: (rx, tx)} with counters."""
+        """For each view: open it, then fetch each data script right after re-opening it.
+        Returns {label: ((rx, tx), fields)} for instances with byte counters."""
         found = {}
-        tags = []
+        done = set()
         for v in views:
-            vt = self.view_tags(v)
-            report.setdefault("views", {})[v] = vt
-            tags += vt
-        for t in known_tags:
-            if t not in tags:
-                tags.append(t)
-        for tag in tags:
-            try:
-                insts = self.data(tag)
-            except Exception as e:
-                report.setdefault("tags", {})[tag] = f"error: {str(e)[:80]}"
-                continue
-            fields_seen = sorted({k for _, f in insts for k in f})
-            with_bytes = 0
-            for i, (group, f) in enumerate(insts):
-                c = counters_of(f)
-                if c:
-                    with_bytes += 1
-                    found[f"{tag.split('.lua')[0]}|{group}|{instance_label(f, i)}"] = (c, f)
-            report.setdefault("tags", {})[tag] = {"instances": len(insts), "with_byte_counters": with_bytes,
-                                                 "fields": fields_seen[:60]}
+            tags = self.view_tags(v, report)
+            for t in known_tags:
+                if t not in tags:
+                    tags.append(t)
+            for tag in tags:
+                if tag in done:
+                    continue
+                self.open_view(v)
+                try:
+                    insts = self.data(tag)
+                except Exception as e:
+                    report.setdefault("tags", {}).setdefault(tag, f"error after {v}: {str(e)[:60]}")
+                    continue
+                done.add(tag)
+                self._take(tag, insts, found, report)
         return found
+
+    def _take(self, tag, insts, found, report):
+        fields_seen = sorted({k for _, f in insts for k in f})
+        with_bytes = 0
+        for i, (group, f) in enumerate(insts):
+            c = counters_of(f)
+            if c:
+                with_bytes += 1
+                found[f"{tag.split('.lua')[0]}|{group}|{instance_label(f, i)}"] = (c, f)
+        report.setdefault("tags", {})[tag] = {"instances": len(insts), "with_byte_counters": with_bytes,
+                                             "fields": fields_seen[:60]}
 
 
 def pick_wan(found):
@@ -234,6 +271,12 @@ def read(host, username, password, report=None):
     try:
         r.login()
         report["login"] = "ok"
+        report["login_response"] = getattr(r, "login_response", {})
+        # Like a browser after logging in: load the main page once.
+        try:
+            r.s.get(r.base + "/", timeout=10)
+        except requests.RequestException:
+            pass
         wan = pick_wan(r.collect(WAN_VIEWS, WAN_TAGS, report.setdefault("wan", {})))
         if wan:
             return "wan", wan
