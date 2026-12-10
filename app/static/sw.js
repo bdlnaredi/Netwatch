@@ -1,5 +1,5 @@
 // NetWatch service worker: keeps the app shell available, always fetches live data.
-const CACHE = "netwatch-v1.1";
+const CACHE = "netwatch-v1.5.1";
 const SHELL = ["/", "/static/app.js", "/static/style.css", "/static/icon.svg", "/static/icon-192.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener("activate", e => {

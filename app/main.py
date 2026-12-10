@@ -19,7 +19,7 @@ from . import blocker, catalog, db, dhcp, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -770,7 +770,20 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    # Add the version to file links so browsers load the new files after an update.
+    with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    for name in ("app.js", "style.css"):
+        html = html.replace(f"/static/{name}", f"/static/{name}?v={VERSION}")
+    return RawResponse(html, media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.middleware("http")
+async def no_stale_static(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.on_event("startup")

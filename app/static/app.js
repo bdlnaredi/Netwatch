@@ -806,7 +806,7 @@ async function renderSettings() {
   const ip = (st.net && st.net.ip) || "YOUR-UNRAID-IP";
   const tog = (key, label) => `<label class="inline"><label class="switch"><input type="checkbox" data-set="${key}" ${s[key] === "1" ? "checked" : ""}><span></span></label> ${label}</label>`;
   view.innerHTML = `
-    <h1>Settings</h1><p class="sub">NetWatch ${esc(st.version)}</p>
+    <h1>Settings</h1><p class="sub">NetWatch version <b>${esc(st.version)}</b></p>
     <div class="panel"><h2>Phone alerts</h2>
       <p class="muted" style="margin-top:0">Get alerts on your phone through Telegram, ntfy, or both.</p>
       <div class="two">
