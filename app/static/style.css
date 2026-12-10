@@ -152,3 +152,42 @@ details ol { padding-left: 18px; }
 .btn[disabled] { opacity: .6; cursor: wait; }
 a.btn { color: var(--text); display: inline-block; }
 a.btn.primary { color: #fff; }
+
+/* ---- speedometer ---- */
+.speedo { display: flex; flex-direction: column; align-items: center; padding: 6px 0 4px; }
+.speedo-dial { position: relative; width: 100%; max-width: 420px; }
+.g-svg { width: 100%; display: block; transition: opacity .4s; }
+.speedo:not(.running) .g-svg { opacity: .28; }
+.g-track { fill: none; stroke: #232b36; stroke-width: 22; stroke-linecap: round; }
+.g-fill { fill: none; stroke-width: 22; stroke-linecap: round; transition: stroke-dasharray .3s linear; }
+.g-tick { stroke: #3a4452; stroke-width: 1.5; }
+.g-tick.major { stroke: #5b6675; stroke-width: 2; }
+.g-lbl { fill: var(--muted); font-size: 12px; font-weight: 600; }
+.g-needle { transform-box: view-box; transform-origin: 160px 160px; transition: transform .3s linear; }
+.g-needle-body { fill: #e6edf3; filter: drop-shadow(0 0 6px rgba(255,255,255,.35)); }
+.g-hub { fill: #e6edf3; stroke: var(--panel); stroke-width: 4; }
+.g-num { fill: var(--text); font-size: 42px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.g-unit { fill: var(--muted); font-size: 14px; }
+.speedo[data-phase="upload"] .g-needle-body { fill: #f0abfc; }
+.go-btn { position: absolute; left: 50%; top: 55%; transform: translate(-50%, -50%); width: 150px; height: 150px; border-radius: 50%;
+  border: 3px solid #1fb5e8; background: radial-gradient(circle, rgba(31,181,232,.12), rgba(14,17,22,.6) 70%); color: #fff;
+  font-size: 40px; font-weight: 700; letter-spacing: .04em; cursor: pointer; transition: transform .2s, box-shadow .2s, opacity .3s;
+  box-shadow: 0 0 0 0 rgba(31,181,232,.5); animation: go-pulse 2.4s infinite; }
+.go-btn span { font-size: 36px; }
+.go-btn:hover { transform: translate(-50%, -50%) scale(1.05); box-shadow: 0 0 40px rgba(31,181,232,.45); }
+.speedo.running .go-btn { opacity: 0; pointer-events: none; transform: translate(-50%, -50%) scale(.6); }
+@keyframes go-pulse { 0% { box-shadow: 0 0 0 0 rgba(31,181,232,.45); } 70% { box-shadow: 0 0 0 22px rgba(31,181,232,0); } 100% { box-shadow: 0 0 0 0 rgba(31,181,232,0); } }
+.speedo-results { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; width: 100%; max-width: 620px; margin-top: 10px; }
+.sr { text-align: center; padding: 12px 8px; border-radius: 12px; border: 1px solid transparent; transition: border-color .3s, background .3s; }
+.sr.active { border-color: var(--line); background: var(--panel2); }
+.sr.active .sr-v { color: var(--muted); }
+.sr-h { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--muted); display: flex; align-items: center; justify-content: center; gap: 6px; }
+.sr-h small { font-weight: 500; letter-spacing: 0; }
+.sr-ic { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 13px; color: #fff; }
+.sr-ic.ping { background: #e0a526; }
+.sr-ic.down { background: #1fb5e8; }
+.sr-ic.up { background: #a855f7; }
+.sr-v { font-size: 34px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.speedo-status { margin-top: 8px; min-height: 18px; }
+@media (max-width: 720px) { .go-btn { width: 110px; height: 110px; } .go-btn span { font-size: 26px; } .sr-v { font-size: 24px; } }
+@media (max-width: 720px) { .top nav { overflow-x: auto; scrollbar-width: none; } .top nav::-webkit-scrollbar { display: none; } .top nav a { white-space: nowrap; } }

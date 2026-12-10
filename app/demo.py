@@ -65,3 +65,25 @@ def seed():
         ts = now - i * 60
         db.x("INSERT INTO health(ts,ok,internet_ms,router_ms) VALUES(?,?,?,?)",
              (ts, 1, random.uniform(12, 30) + (40 if 600 < i < 640 else 0), random.uniform(0.6, 2)))
+
+
+def fake_speedtest():
+    """Demo only: animate the speedometer without using the network."""
+    import math
+    from . import health
+    s, live = health.STATE, health.STATE["live"]
+    s["speedtest_running"] = True
+    live.update(phase="ping", mbps=0.0, ping=None, down=None, up=None)
+    time.sleep(1.2)
+    live["ping"] = 9.0
+    for phase, target, secs in (("download", 94.0, 5), ("upload", 88.0, 4)):
+        live.update(phase=phase, mbps=0.0)
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            k = min(1, (time.time() - t0) / 1.2)
+            live["mbps"] = round(target * k * (1 + 0.06 * math.sin(time.time() * 7)), 1)
+            time.sleep(0.1)
+        live[{"download": "down", "upload": "up"}[phase]] = target
+    db.x("INSERT INTO speedtests(ts,down,up,ping) VALUES(?,?,?,?)", (time.time(), 94.0, 88.0, 9.0))
+    live.update(phase="done", mbps=0.0)
+    s["speedtest_running"] = False

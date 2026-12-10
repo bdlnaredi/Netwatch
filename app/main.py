@@ -522,11 +522,20 @@ def get_health():
     }
 
 
+@app.get("/api/speedtest/live")
+def speedtest_live():
+    return {"running": health.STATE["speedtest_running"], **health.STATE["live"]}
+
+
 @app.post("/api/speedtest")
 def speedtest():
     if health.STATE["speedtest_running"]:
         return {"ok": True, "running": True}
-    threading.Thread(target=health.run_speedtest, daemon=True).start()
+    if DEMO:
+        from . import demo
+        threading.Thread(target=demo.fake_speedtest, daemon=True).start()
+    else:
+        threading.Thread(target=health.run_speedtest, daemon=True).start()
     return {"ok": True}
 
 

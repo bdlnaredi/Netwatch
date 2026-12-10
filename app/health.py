@@ -10,7 +10,9 @@ from . import db, notify, scanner
 log = logging.getLogger("netwatch.health")
 
 STATE = {"online": None, "since": None, "internet_ms": None, "router_ms": None, "last_check": 0,
-         "speedtest_running": False, "speedtest_progress": ""}
+         "speedtest_running": False, "speedtest_progress": "",
+         # Live values for the speedometer while a test runs.
+         "live": {"phase": "", "mbps": 0.0, "ping": None, "down": None, "up": None}}
 INTERNET_TARGETS = [("1.1.1.1", 53), ("8.8.8.8", 53), ("208.67.222.222", 53), ("9.9.9.9", 53)]
 _speed_lock = threading.Lock()
 
@@ -130,9 +132,24 @@ def _measure(fn, seconds, threads=4):
     ts = [threading.Thread(target=fn, args=(deadline, counter, lock), daemon=True) for _ in range(threads)]
     for t in ts:
         t.start()
+    # Update the live speed (last ~1.5 s) for the speedometer.
+    history = [(start, 0)]
+    while any(t.is_alive() for t in ts) and time.time() < deadline + 25:
+        time.sleep(0.25)
+        now = time.time()
+        with lock:
+            total = counter[0]
+        history.append((now, total))
+        while len(history) > 2 and now - history[0][0] > 1.5:
+            history.pop(0)
+        t0, b0 = history[0]
+        if now > t0:
+            STATE["live"]["mbps"] = round((total - b0) * 8 / (now - t0) / 1e6, 1)
+        if now >= deadline:
+            break
     for t in ts:
-        t.join(seconds + 25)
-    elapsed = max(time.time() - start, 0.1)
+        t.join(max(0, deadline + 25 - time.time()))
+    elapsed = max(min(time.time(), deadline + 2) - start, 0.1)
     return counter[0] * 8 / elapsed / 1e6
 
 
@@ -140,16 +157,26 @@ def run_speedtest():
     if not _speed_lock.acquire(blocking=False):
         return None
     STATE["speedtest_running"] = True
+    live = STATE["live"]
+    live.update(phase="ping", mbps=0.0, ping=None, down=None, up=None)
     try:
         STATE["speedtest_progress"] = "Measuring ping…"
-        pings = [p for p in (tcp_ms("speed.cloudflare.com", 443) for _ in range(5)) if p is not None]
+        pings = []
+        for _ in range(5):
+            p = tcp_ms("speed.cloudflare.com", 443)
+            if p is not None:
+                pings.append(p)
+                live["ping"] = round(min(pings), 1)
         if not pings:
             raise RuntimeError("Could not reach the speed test server")
         ping = min(pings)
         STATE["speedtest_progress"] = "Testing download…"
+        live.update(phase="download", mbps=0.0)
         down = _measure(_download, 10)
+        live.update(down=round(down, 1), phase="upload", mbps=0.0)
         STATE["speedtest_progress"] = "Testing upload…"
         up = _measure(_upload, 8)
+        live.update(up=round(up, 1), phase="done", mbps=0.0)
         db.x("INSERT INTO speedtests(ts,down,up,ping,error) VALUES(?,?,?,?, '')",
              (time.time(), round(down, 1), round(up, 1), round(ping, 1)))
         threshold = float(db.get_setting("alert_speed_below") or 0)
@@ -158,6 +185,7 @@ def run_speedtest():
                         f"Speed test: {down:.0f} Mbps down / {up:.0f} Mbps up (your alert is below {threshold:.0f} Mbps).")
         return {"down": down, "up": up, "ping": ping}
     except Exception as e:
+        live.update(phase="error", mbps=0.0)
         db.x("INSERT INTO speedtests(ts,down,up,ping,error) VALUES(?,?,?,?,?)", (time.time(), 0, 0, 0, str(e)[:200]))
         return None
     finally:

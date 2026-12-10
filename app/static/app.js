@@ -534,6 +534,105 @@ async function renderBlocker() {
   };
 }
 
+
+// ---------------------------------------------------------- speedometer
+const SCALE = [0, 5, 10, 50, 100, 250, 500, 750, 1000];
+const G = { cx: 160, cy: 160, r: 120, sweep: 240 };
+const ARC_LEN = G.r * G.sweep * Math.PI / 180;
+function gFrac(v) {
+  v = Math.max(0, v || 0);
+  if (v >= SCALE[SCALE.length - 1]) return 1;
+  for (let i = 1; i < SCALE.length; i++) {
+    if (v <= SCALE[i]) return (i - 1 + (v - SCALE[i - 1]) / (SCALE[i] - SCALE[i - 1])) / (SCALE.length - 1);
+  }
+  return 1;
+}
+function gPoint(frac, r) {
+  const a = (-G.sweep / 2 + frac * G.sweep) * Math.PI / 180;
+  return [G.cx + r * Math.sin(a), G.cy - r * Math.cos(a)];
+}
+function speedGauge() {
+  const [sx, sy] = gPoint(0, G.r), [ex, ey] = gPoint(1, G.r);
+  const arc = `M${sx.toFixed(2)},${sy.toFixed(2)} A${G.r},${G.r} 0 1 1 ${ex.toFixed(2)},${ey.toFixed(2)}`;
+  const labels = SCALE.map((v, i) => {
+    const [x, y] = gPoint(i / (SCALE.length - 1), G.r - 44);
+    return `<text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="middle" class="g-lbl">${v}</text>`;
+  }).join("");
+  const ticks = Array.from({ length: (SCALE.length - 1) * 4 + 1 }, (_, i) => {
+    const f = i / ((SCALE.length - 1) * 4), major = i % 4 === 0;
+    const [x1, y1] = gPoint(f, G.r - 14), [x2, y2] = gPoint(f, G.r - (major ? 22 : 18));
+    return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" class="g-tick ${major ? "major" : ""}"/>`;
+  }).join("");
+  return `<div class="speedo" id="speedo">
+    <div class="speedo-dial">
+      <svg viewBox="0 0 320 290" class="g-svg">
+        <defs>
+          <linearGradient id="g-down" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1fb5e8"/><stop offset="1" stop-color="#2dd4a7"/></linearGradient>
+          <linearGradient id="g-up" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8b5cf6"/><stop offset="1" stop-color="#d946ef"/></linearGradient>
+          <filter id="g-glow"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        </defs>
+        <path d="${arc}" class="g-track"/>
+        <path d="${arc}" class="g-fill" id="g-fill" stroke="url(#g-down)" stroke-dasharray="0 ${ARC_LEN}" filter="url(#g-glow)" style="opacity:0"/>
+        ${ticks}${labels}
+        <g id="g-needle" class="g-needle" style="transform: rotate(-120deg)">
+          <polygon points="${G.cx - 5},${G.cy} ${G.cx},${G.cy - G.r + 30} ${G.cx + 5},${G.cy}" class="g-needle-body"/>
+        </g>
+        <circle cx="${G.cx}" cy="${G.cy}" r="12" class="g-hub"/>
+        <text x="${G.cx}" y="${G.cy + 62}" text-anchor="middle" class="g-num" id="g-num">0</text>
+        <text x="${G.cx}" y="${G.cy + 84}" text-anchor="middle" class="g-unit" id="g-unit">Mbps</text>
+      </svg>
+      <button class="go-btn" id="go"><span>GO</span></button>
+    </div>
+    <div class="speedo-results">
+      <div class="sr" id="sr-ping"><div class="sr-h"><span class="sr-ic ping">◷</span>PING <small>ms</small></div><div class="sr-v">—</div></div>
+      <div class="sr" id="sr-down"><div class="sr-h"><span class="sr-ic down">↓</span>DOWNLOAD <small>Mbps</small></div><div class="sr-v">—</div></div>
+      <div class="sr" id="sr-up"><div class="sr-h"><span class="sr-ic up">↑</span>UPLOAD <small>Mbps</small></div><div class="sr-v">—</div></div>
+    </div>
+    <div class="speedo-status muted small" id="g-status"></div>
+  </div>`;
+}
+function fmtMbps(v) { return v == null ? "—" : v >= 100 ? Math.round(v) : v.toFixed(1); }
+function setGauge(v, phase) {
+  const f = gFrac(v);
+  const needle = $("#g-needle"); if (!needle) return;
+  needle.style.transform = `rotate(${-G.sweep / 2 + f * G.sweep}deg)`;
+  const fill = $("#g-fill");
+  fill.setAttribute("stroke-dasharray", `${(f * ARC_LEN).toFixed(1)} ${ARC_LEN}`);
+  fill.style.opacity = f > 0.003 ? 1 : 0;
+  fill.setAttribute("stroke", phase === "upload" ? "url(#g-up)" : "url(#g-down)");
+  $("#g-num").textContent = fmtMbps(v || 0);
+  $("#speedo").dataset.phase = phase || "";
+}
+function setResults(r) {
+  const put = (id, v, active) => { const e = $(id); if (!e) return; e.querySelector(".sr-v").textContent = v; e.classList.toggle("active", !!active); };
+  put("#sr-ping", r.ping == null ? "—" : Math.round(r.ping), r.phase === "ping");
+  put("#sr-down", fmtMbps(r.down), r.phase === "download");
+  put("#sr-up", fmtMbps(r.up), r.phase === "upload");
+}
+let gaugePoll = null;
+function startGaugePolling() {
+  clearInterval(gaugePoll);
+  $("#speedo").classList.add("running");
+  gaugePoll = setInterval(async () => {
+    if (!$("#speedo")) return clearInterval(gaugePoll);
+    let x; try { x = await api("/speedtest/live"); } catch { return; }
+    const phaseText = { ping: "Measuring ping…", download: "Testing download…", upload: "Testing upload…" }[x.phase] || "";
+    $("#g-status").textContent = phaseText;
+    if (x.phase === "download" || x.phase === "upload") setGauge(x.mbps, x.phase);
+    else setGauge(0, x.phase);
+    setResults(x);
+    const liveBox = { download: "#sr-down", upload: "#sr-up" }[x.phase];
+    if (liveBox && x.running) $(liveBox + " .sr-v").textContent = fmtMbps(x.mbps);
+    if (!x.running) {
+      clearInterval(gaugePoll);
+      $("#speedo").classList.remove("running");
+      setGauge(0, "");
+      if (x.phase === "error") { $("#g-status").textContent = "The test failed — check the internet connection and try again."; }
+      else { $("#g-status").textContent = "Done."; setTimeout(renderHealth, 1500); }
+    }
+  }, 300);
+}
+
 // ---------------------------------------------------------------- health
 function lineChart(points, key, color, unit) {
   const vals = points.map(p => p[key]).filter(v => v != null);
@@ -570,12 +669,9 @@ async function renderHealth() {
       <div class="stat"><div class="v">${s.internet_ms != null ? Math.round(s.internet_ms) + " ms" : "—"}</div><div class="l">Ping to internet</div></div>
       <div class="stat"><div class="v">${s.router_ms != null ? s.router_ms.toFixed(1) + " ms" : "—"}</div><div class="l">Ping to router</div></div>
     </div>
-    <div class="panel"><div class="row spread"><h2>Speed tests</h2>
-      <button class="btn primary" id="st" ${s.speedtest_running ? "disabled" : ""}>${s.speedtest_running ? esc(s.speedtest_progress || "Running…") : "▶ Run speed test"}</button></div>
-      ${last ? `<div class="stats" style="margin:4px 0 14px">
-        <div class="stat flat"><div class="v">${Math.round(last.down)} <small>Mbps</small></div><div class="l">⬇ Download (${ago(last.ts)})</div></div>
-        <div class="stat flat"><div class="v">${Math.round(last.up)} <small>Mbps</small></div><div class="l">⬆ Upload</div></div>
-        <div class="stat flat"><div class="v">${Math.round(last.ping)} <small>ms</small></div><div class="l">Ping</div></div></div>` : ""}
+    <div class="panel"><h2>Speed test</h2>
+      ${speedGauge()}
+      <h2 style="margin-top:22px">History</h2>
       ${tests.length ? `<div class="chart speed">${tests.map((t, i) => `<div class="bar">
         <div class="pair"><div class="fill" style="height:${t.down / maxSpeed * 100}%" data-tip="⬇ ${Math.round(t.down)} Mbps"></div>
         <div class="fill up" style="height:${t.up / maxSpeed * 100}%" data-tip="⬆ ${Math.round(t.up)} Mbps"></div></div>
@@ -592,14 +688,15 @@ async function renderHealth() {
         <td>${o.end ? dur(o.duration) : '<span class="badge blk">still down</span> ' + dur(o.duration)}</td></tr>`).join("")}</table>
         <p class="muted small">You can share this log with Netplus as proof when you complain about outages.</p>`
         : `<div class="empty">No outages recorded. 🎉</div>`}</div>`;
-  $("#st").onclick = async () => {
-    await api("/speedtest", { method: "POST" }); toast("Speed test started — takes about 30 seconds");
-    const poll = setInterval(async () => {
-      if (!location.hash.startsWith("#/health")) return clearInterval(poll);
-      const x = await api("/health");
-      if (!x.state.speedtest_running) { clearInterval(poll); renderHealth(); }
-      else { $("#st").textContent = x.state.speedtest_progress || "Running…"; $("#st").disabled = true; }
-    }, 2000);
+  if (last) {
+    setResults({ ping: last.ping, down: last.down, up: last.up });
+    $("#g-status").textContent = `Last test ${ago(last.ts)}`;
+  }
+  if (s.speedtest_running) startGaugePolling();
+  $("#go").onclick = async () => {
+    await api("/speedtest", { method: "POST" });
+    setResults({ ping: null, down: null, up: null, phase: "ping" });
+    startGaugePolling();
   };
 }
 
@@ -700,7 +797,7 @@ async function route() {
     if (h.startsWith("#/device/")) await renderDevice(decodeURIComponent(h.slice(9)));
     else if (h.startsWith("#/groups")) await renderGroups();
     else if (h.startsWith("#/blocker")) await renderBlocker();
-    else if (h.startsWith("#/health")) { await renderHealth(); refreshTimer = setInterval(() => $("#modal").classList.contains("hidden") && renderHealth(), 60000); }
+    else if (h.startsWith("#/health")) { await renderHealth(); refreshTimer = setInterval(() => $("#modal").classList.contains("hidden") && !($("#speedo") && $("#speedo").classList.contains("running")) && renderHealth(), 60000); }
     else if (h.startsWith("#/settings")) await renderSettings();
     else { await renderDevices(); refreshTimer = setInterval(() => { if (!$("#modal").classList.contains("hidden")) return;
       if (document.activeElement && document.activeElement.id === "q") return; renderDevices(); }, 30000); }
