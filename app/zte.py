@@ -126,6 +126,9 @@ class ZTERouter:
         self.s = requests.Session()
         self.s.trust_env = False  # talk to the router directly
         self.s.headers.update({"User-Agent": UA, "Referer": self.base + "/", "X-Requested-With": "XMLHttpRequest"})
+        # The router's login page sets this with JavaScript to check cookies work; without it,
+        # the router treats every request after login as not logged in (404 / SessionTimeout).
+        self.s.cookies.set("_TESTCOOKIESUPPORT", "1", path="/")
         try:
             self.s.get(self.base + "/", timeout=10)
             entry = self._get(f"/?_type=loginData&_tag=login_entry&_={self._g()}").json()

@@ -19,7 +19,7 @@ from . import blocker, catalog, db, dhcp, export, health, notify, scanner, usage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
