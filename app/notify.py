@@ -5,7 +5,10 @@ import threading
 import urllib.parse
 import urllib.request
 
+import urllib.error
+
 from . import db
+from .errors import describe
 
 log = logging.getLogger("netwatch.notify")
 
@@ -25,16 +28,16 @@ def send_now(title, message):
             body = json.dumps({"chat_id": chat, "text": f"{title}\n{message}"}).encode()
             _post(f"https://api.telegram.org/bot{token}/sendMessage", body, {"Content-Type": "application/json"})
             results.append(("Telegram", ""))
-        except Exception as e:
-            results.append(("Telegram", str(e)))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            results.append(("Telegram", describe(e)))
     ntfy = db.get_setting("ntfy_url")
     if ntfy:
         try:
             title_hdr = title.encode("ascii", "ignore").decode().strip() or "NetWatch"
             _post(ntfy, message.encode(), {"Title": title_hdr, "Tags": "satellite"})
             results.append(("ntfy", ""))
-        except Exception as e:
-            results.append(("ntfy", str(e)))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            results.append(("ntfy", describe(e)))
     for ch, err in results:
         if err:
             log.warning("%s alert failed: %s", ch, err)

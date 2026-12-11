@@ -11,9 +11,12 @@ import hashlib
 import logging
 import re
 import time
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as StdET
 
 import requests
+from defusedxml import ElementTree as ET
+
+from .errors import describe
 
 log = logging.getLogger("netwatch.zte")
 
@@ -39,12 +42,31 @@ SCRIPT_RE = re.compile(r"""src\s*=\s*["']([^"']+\.js)""", re.I)
 SKIP_TAG = re.compile(r"(restart|reboot|reset|factory|upgrade|backup|restore|password|logout|set|del|add)", re.I)
 
 
+MESSAGES = {
+    "unreachable": "Can't reach the router. Check the router address.",
+    "not_zte": "This router's login page is a different type than expected (no ZTE login data).",
+    "no_session": "The router didn't give a login session.",
+    "bad_token": "Couldn't read the router's login token.",
+    "refused": "The router refused the login — check the username and password.",
+    "unexpected": "The router gave an unexpected answer to the login.",
+    "locked": "The router has locked logins after wrong passwords. Wait a few minutes and try again.",
+}
+
+
 class LoginError(Exception):
-    pass
+    """Login problem. `code` picks a fixed message from MESSAGES."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+    @property
+    def message(self):
+        return MESSAGES.get(self.code, "Logging in to the router failed.")
 
 
-class LockedError(Exception):
-    pass
+class LockedError(LoginError):
+    def __init__(self):
+        super().__init__("locked")
 
 
 def _flatten(root):
@@ -55,7 +77,7 @@ def _flatten(root):
         for inst in group.iter("Instance"):
             names, vals = inst.findall("ParaName"), inst.findall("ParaValue")
             if names and len(names) == len(vals):
-                out.append((group.tag, {n.text or "": (v.text or "") for n, v in zip(names, vals)}))
+                out.append((group.tag, {n.text or "": (v.text or "") for n, v in zip(names, vals, strict=True)}))
     return out
 
 
@@ -132,22 +154,24 @@ class ZTERouter:
         try:
             self.s.get(self.base + "/", timeout=10)
             entry = self._get(f"/?_type=loginData&_tag=login_entry&_={self._g()}").json()
-        except requests.RequestException as e:
-            raise LoginError(f"Can't reach the router at {self.base}: {e}")
+        except requests.RequestException:
+            raise LoginError("unreachable") from None
         except ValueError:
-            raise LoginError("This router's login page is a different type than expected (no ZTE login data).")
+            raise LoginError("not_zte") from None
         if entry.get("lockingTime", 0) not in (0, None):
-            raise LockedError(f"The router has locked logins for {entry.get('lockingTime')} seconds after wrong passwords.")
+            raise LockedError()
         sess = entry.get("sess_token")
         if not sess:
-            raise LoginError("The router didn't give a login session.")
+            raise LoginError("no_session")
         tok_xml = self._get(f"/?_type=loginData&_tag=login_token&_={self._g()}").content
         try:
             token = (ET.fromstring(tok_xml).text or "").strip()
-        except ET.ParseError:
-            raise LoginError("Couldn't read the router's login token.")
+        except StdET.ParseError:
+            raise LoginError("bad_token") from None
         if not token:
-            raise LoginError("Empty login token from the router.")
+            raise LoginError("bad_token")
+        # The router's own login protocol requires SHA-256(password + one-time token).
+        # This is not how NetWatch stores passwords; it is what the router expects.
         pw = hashlib.sha256((self.password + token).encode()).hexdigest()
         r = self.s.post(self.base + "/?_type=loginData&_tag=login_entry", timeout=10,
                         data={"action": "login", "Password": pw, "Username": self.username, "_sessionTOKEN": sess})
@@ -157,12 +181,12 @@ class ZTERouter:
         except ValueError:
             res = {}
         if res.get("lockingTime", 0) and res.get("lockingTime") != 0:
-            raise LockedError(f"The router has locked logins ({res.get('loginErrMsg') or 'too many wrong passwords'}).")
+            raise LockedError()
         self.login_response = {k: v for k, v in res.items() if "token" not in k.lower() and "sess" not in k.lower()}
         if res.get("loginErrMsg"):
-            raise LoginError(f"Router refused the login: {res['loginErrMsg']}")
+            raise LoginError("refused")
         if res.get("login_need_refresh") is None and not res:
-            raise LoginError("Router gave an unexpected answer to the login.")
+            raise LoginError("unexpected")
         return True
 
     def logout(self):
@@ -171,8 +195,8 @@ class ZTERouter:
         try:
             self.s.post(self.base + "/?_type=loginData&_tag=logout_entry", timeout=5,
                         data={"IF_LogOff": "1"})
-        except Exception:
-            pass
+        except requests.RequestException:
+            pass  # logging out is best-effort; the router ends the session itself later
         self.s.close()
         self.s = None
 
@@ -199,7 +223,7 @@ class ZTERouter:
             try:
                 texts.append(self._get(src if src.startswith("/") else "/" + src).text)
             except requests.RequestException:
-                pass
+                pass  # a script that won't load just isn't searched
         tags = set()
         for t in texts:
             for name, _, params in TAG_RE.findall(t):
@@ -210,12 +234,17 @@ class ZTERouter:
         return sorted(tags)
 
     def data(self, tag):
-        r = self._get(f"/?_type=menuData&_tag={tag}&_={self._g()}")
-        root = ET.fromstring(r.content)
-        err = root.findtext("IF_ERRORSTR")
-        if err and err not in ("SUCC", ""):
-            raise ValueError(err)
-        return _flatten(root)
+        """Returns (instances, problem). problem is '' on success, else a short reason."""
+        try:
+            r = self._get(f"/?_type=menuData&_tag={tag}&_={self._g()}")
+            root = ET.fromstring(r.content)
+        except (requests.RequestException, StdET.ParseError, ValueError) as e:
+            return [], describe(e)
+        err = root.findtext("IF_ERRORSTR") or ""
+        if err and err != "SUCC":
+            # The router's own status word, e.g. SessionTimeout (letters only).
+            return [], re.sub(r"[^A-Za-z]", "", err)[:40] or "router error"
+        return _flatten(root), ""
 
     def collect(self, views, known_tags, report):
         """For each view: open it, then fetch each data script right after re-opening it.
@@ -234,10 +263,9 @@ class ZTERouter:
                 if tag in done:
                     continue
                 self.open_view(v)
-                try:
-                    insts = self.data(tag)
-                except Exception as e:
-                    report.setdefault("tags", {}).setdefault(tag, f"error after {v}: {str(e)[:60]}")
+                insts, problem = self.data(tag)
+                if problem:
+                    report.setdefault("tags", {}).setdefault(tag, f"error after {v}: {problem}")
                     continue
                 done.add(tag)
                 self._take(tag, insts, found, report)
@@ -267,7 +295,7 @@ def discover_views(router, report):
     try:
         main = router._get("/").text
     except requests.RequestException as e:
-        info["error"] = str(e)[:100]
+        info["error"] = describe(e)
         return []
     info["main_length"] = len(main)
     info["main_sample"] = re.sub(r"\s+", " ", main[:300])
@@ -278,7 +306,7 @@ def discover_views(router, report):
         try:
             texts.append(router._get(src if src.startswith("/") else "/" + src).text)
         except requests.RequestException:
-            pass
+            pass  # the main page is optional; data requests work without it
     names = set()
     for t in texts:
         for rx in VIEW_RE:
@@ -323,7 +351,7 @@ def read(host, username, password, report=None):
         try:
             r.s.get(r.base + "/", timeout=10)
         except requests.RequestException:
-            pass
+            pass  # optional page load, same as a browser after login
         found_views = discover_views(r, report)
         wan_views = [v for v in found_views if re.search(r"wan|internet|pon", v, re.I)] + WAN_VIEWS
         lan_views = [v for v in found_views if not re.search(r"wan|internet|pon", v, re.I)] + LAN_VIEWS

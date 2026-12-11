@@ -6,6 +6,7 @@ import time
 import urllib.request
 
 from . import db, notify, scanner
+from .errors import describe
 
 log = logging.getLogger("netwatch.health")
 
@@ -184,9 +185,11 @@ def run_speedtest():
             notify.send(None, "🐢 Slow internet",
                         f"Speed test: {down:.0f} Mbps down / {up:.0f} Mbps up (your alert is below {threshold:.0f} Mbps).")
         return {"down": down, "up": up, "ping": ping}
-    except Exception as e:
+    except Exception as e:  # record the failed test with a friendly reason
         live.update(phase="error", mbps=0.0)
-        db.x("INSERT INTO speedtests(ts,down,up,ping,error) VALUES(?,?,?,?,?)", (time.time(), 0, 0, 0, str(e)[:200]))
+        reason = "couldn't reach the speed test server" if isinstance(e, RuntimeError) else describe(e)
+        db.x("INSERT INTO speedtests(ts,down,up,ping,error) VALUES(?,?,?,?,?)",
+             (time.time(), 0, 0, 0, "Speed test failed: " + reason))
         return None
     finally:
         STATE["speedtest_running"] = False

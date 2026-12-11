@@ -5,7 +5,6 @@ Devices get: an IP from the range, the real router as their gateway, and NetWatc
 Off by default. Before switching on, the router's own DHCP server must be turned off.
 """
 import ipaddress
-import json
 import logging
 import os
 import random
@@ -119,7 +118,7 @@ def validate(cfg, extra_reservations=None):
             if ip and a <= ipaddress.ip_address(ip) <= b:
                 errs.append(f"The range includes the {label}'s address {ip}. Pick a range that leaves it out.")
         except ValueError:
-            pass
+            pass  # not an IP address: nothing to compare
     try:
         if ipaddress.ip_address(cfg["gateway"]) not in net:
             errs.append("The gateway (router) must be on your network.")
@@ -183,7 +182,7 @@ def leases():
                     out.append({"expires": int(p[0]), "mac": p[1].lower(), "ip": p[2],
                                 "hostname": "" if p[3] == "*" else p[3]})
     except FileNotFoundError:
-        pass
+        pass  # no leases yet
     return out
 
 
@@ -266,7 +265,7 @@ def find_other_servers(timeout=4.0):
     try:
         captured = sn.stop() or []
     except Exception as e:
-        raise RuntimeError(f"couldn't listen for DHCP answers ({e})")
+        raise RuntimeError("couldn't listen for DHCP answers") from e
     for p in captured:
         try:
             if BOOTP in p and p[BOOTP].xid == xid and p[BOOTP].op == 2:

@@ -194,14 +194,59 @@ def x(sql, args=()):
         return cur.lastrowid
 
 
+# Settings that are secrets: stored encrypted with a key kept in the data folder.
+SECRET_KEYS = {"router_password", "telegram_token", "ntfy_url"}
+_fernet = None
+
+
+def _cipher():
+    global _fernet
+    if _fernet is None:
+        from cryptography.fernet import Fernet
+        path = os.path.join(DATA_DIR, ".secret.key")
+        if not os.path.exists(path):
+            os.makedirs(DATA_DIR, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(Fernet.generate_key())
+        with open(path, "rb") as f:
+            _fernet = Fernet(f.read().strip())
+    return _fernet
+
+
+def _encrypt(value):
+    return "enc:" + _cipher().encrypt(value.encode()).decode() if value else ""
+
+
+def _decrypt(value):
+    if not value or not value.startswith("enc:"):
+        return value or ""
+    from cryptography.fernet import InvalidToken
+    try:
+        return _cipher().decrypt(value[4:].encode()).decode()
+    except InvalidToken:
+        return ""  # key file replaced: the secret has to be entered again
+
+
 def get_setting(key):
     r = q1("SELECT value FROM settings WHERE key=?", (key,))
-    return r["value"] if r else DEFAULT_SETTINGS.get(key)
+    value = r["value"] if r else DEFAULT_SETTINGS.get(key)
+    return _decrypt(value) if key in SECRET_KEYS else value
 
 
 def set_setting(key, value):
+    value = str(value)
+    stored = _encrypt(value) if key in SECRET_KEYS else value
     x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      (key, str(value)))
+      (key, stored))
+
+
+def encrypt_old_secrets():
+    """Encrypt secrets saved by older versions in plain text."""
+    for key in SECRET_KEYS:
+        r = q1("SELECT value FROM settings WHERE key=?", (key,))
+        if r and r["value"] and not r["value"].startswith("enc:"):
+            set_setting(key, r["value"])
 
 
 def today():

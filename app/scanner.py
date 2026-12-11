@@ -8,6 +8,7 @@ import ipaddress
 import socket
 
 from . import db, notify
+from .errors import describe
 from .netinfo import detect
 
 log = logging.getLogger("netwatch.scanner")
@@ -78,7 +79,7 @@ def lookup_hostname(ip, router):
                 name = str(rr.rdata).rstrip(".")
                 return name.split(".")[0] if name and not name[0].isdigit() else ""
     except Exception:
-        pass
+        pass  # many routers don't answer name lookups; the name stays empty
     return ""
 
 
@@ -218,7 +219,7 @@ def scan_once():
         STATE["error"] = "No permission to scan. Run with Network Type: host and add --cap-add=NET_RAW --cap-add=NET_ADMIN."
     except Exception as e:  # keep running whatever happens
         log.exception("scan failed")
-        STATE["error"] = f"Scan failed: {e}"
+        STATE["error"] = f"Scan failed: {describe(e)}."
     finally:
         STATE["scanning"] = False
         STATE["last_scan"] = time.time()
@@ -249,7 +250,7 @@ def start_dhcp_listener():
                     if dev.get("kind") == "other":
                         db.x("UPDATE devices SET kind=? WHERE mac=?", (guess_kind(dev.get("vendor", ""), name), mac))
             except Exception:
-                pass
+                pass  # ignore packets we can't read
 
         net = detect()
         try:

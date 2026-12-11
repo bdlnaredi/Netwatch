@@ -58,7 +58,7 @@ function bytes(b) {
   return Math.round(b / 1e3) + " KB";
 }
 function dur(sec) { return sec < 60 ? Math.round(sec) + " sec" : hm(sec / 60); }
-function when(ts) {
+function fmtWhen(ts) {
   return new Date(ts * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
@@ -263,7 +263,7 @@ async function renderDevice(mac) {
         <div>Maker</div><div>${esc(d.vendor || "Unknown")}</div>
         <div>IP address</div><div class="mono">${esc(d.ip || "—")}${d.fixed_ip ? ` <span class="badge alw">FIXED ${esc(d.fixed_ip)}</span>` : ""}</div>
         <div>MAC address</div><div class="mono">${esc(d.mac)}</div>
-        <div>First seen</div><div>${when(d.first_seen)}</div>
+        <div>First seen</div><div>${fmtWhen(d.first_seen)}</div>
         <div>Daily limit</div><div>${lim ? hm(lim) + (d.limit_minutes ? "" : " (from group)") : "None"}</div>
         <div>Offline alert</div><div>${d.watch ? "On" : "Off"}</div>
         <div>Notes</div><div>${esc(d.notes || "—")}</div>
@@ -273,7 +273,7 @@ async function renderDevice(mac) {
       </div>
       <div class="panel"><h2>Recent sessions</h2>
         ${d.sessions.length ? `<table><tr><th>Connected</th><th>For</th></tr>${d.sessions.map(s =>
-          `<tr><td>${when(s.start)}</td><td>${s.active ? '<span class="badge alw">now</span> ' : ""}${dur(s.duration)}</td></tr>`).join("")}</table>`
+          `<tr><td>${fmtWhen(s.start)}</td><td>${s.active ? '<span class="badge alw">now</span> ' : ""}${dur(s.duration)}</td></tr>`).join("")}</table>`
           : `<div class="empty">No sessions yet</div>`}
       </div>
     </div>
@@ -859,7 +859,7 @@ async function renderHealth() {
     <h1>Internet</h1>
     <p class="sub">Data used, connection checks every minute, and speed tests.</p>
     ${s.online === false ? `<div class="alert bad">❌ The internet is down since ${clock(s.since)}. ${s.router_ms != null ? "Your router is answering, so the problem is probably on Netplus's side." : "Your router isn't answering either — check it has power and the lights are normal."}</div>`
-      : s.online ? `<div class="alert ok">✓ Internet is working${s.since ? " — up since " + when(s.since) : ""}.</div>` : `<div class="alert">Checking the connection…</div>`}
+      : s.online ? `<div class="alert ok">✓ Internet is working${s.since ? " — up since " + fmtWhen(s.since) : ""}.</div>` : `<div class="alert">Checking the connection…</div>`}
     <div class="stats">
       <div class="stat"><div class="v">${h.uptime.day}%</div><div class="l">Uptime today (24 h)</div></div>
       <div class="stat"><div class="v">${h.uptime.week}%</div><div class="l">Uptime 7 days · ${h.outages_week} outages</div></div>
@@ -882,7 +882,7 @@ async function renderHealth() {
     <div class="panel"><h2>Ping to the internet, last 24 hours</h2>${lineChart(h.chart, "ms", "var(--accent2)", "ms")}
       <div class="muted small">Red areas are times the internet was down.</div></div>
     <div class="panel"><div class="row spread"><h2>Outages</h2><a class="btn small" href="/api/export/outages.csv">⬇ Download log</a></div>
-      ${h.outages.length ? `<table><tr><th>Started</th><th>Lasted</th></tr>${h.outages.map(o => `<tr><td>${when(o.start)}</td>
+      ${h.outages.length ? `<table><tr><th>Started</th><th>Lasted</th></tr>${h.outages.map(o => `<tr><td>${fmtWhen(o.start)}</td>
         <td>${o.end ? dur(o.duration) : '<span class="badge blk">still down</span> ' + dur(o.duration)}</td></tr>`).join("")}</table>
         <p class="muted small">You can share this log with Netplus as proof when you complain about outages.</p>`
         : `<div class="empty">No outages recorded. 🎉</div>`}</div>`;
@@ -909,13 +909,13 @@ async function renderSettings() {
     <div class="panel"><h2>Phone alerts</h2>
       <p class="muted" style="margin-top:0">Get alerts on your phone through Telegram, ntfy, or both.</p>
       <div class="two">
-        <div><div class="field"><label>Telegram bot token</label><input type="text" id="s-tgt" value="${esc(s.telegram_token)}" placeholder="123456:ABC-DEF…"></div>
+        <div><div class="field"><label>Telegram bot token</label><div class="row"><input type="password" id="s-tgt" class="grow" value="" autocomplete="off" placeholder="${s.telegram_token_set ? "•••••• saved — type to change" : "123456:ABC-DEF…"}">${s.telegram_token_set ? `<button class="btn small" data-clear="s-tgt">remove</button>` : ""}</div></div>
           <div class="field"><label>Telegram chat ID</label><input type="text" id="s-tgc" value="${esc(s.telegram_chat)}" placeholder="e.g. 987654321"></div>
           <details class="muted small"><summary>How to set up Telegram</summary><ol>
             <li>In Telegram, message <b>@BotFather</b>, send <span class="mono">/newbot</span> and follow the steps. Copy the token it gives you.</li>
             <li>Open your new bot and press <b>Start</b>.</li>
             <li>Message <b>@userinfobot</b> to get your chat ID (a number).</li></ol></details></div>
-        <div><div class="field"><label>ntfy link</label><input type="text" id="s-ntfy" value="${esc(s.ntfy_url)}" placeholder="https://ntfy.sh/my-secret-topic-name"></div>
+        <div><div class="field"><label>ntfy link</label><div class="row"><input type="password" id="s-ntfy" class="grow" value="" autocomplete="off" placeholder="${s.ntfy_url_set ? "•••••• saved — type to change" : "https://ntfy.sh/my-secret-topic-name"}">${s.ntfy_url_set ? `<button class="btn small" data-clear="s-ntfy">remove</button>` : ""}</div></div>
           <details class="muted small"><summary>How to set up ntfy</summary><ol>
             <li>Install the <b>ntfy</b> app from the Play Store.</li>
             <li>Tap <b>+</b> and subscribe to a topic with a long, hard-to-guess name.</li>
@@ -988,8 +988,8 @@ async function renderSettings() {
     ${st.password_required === false ? "" : `<p><button class="btn small" id="logout">Log out</button></p>`}`;
   $("#s-save").onclick = async () => {
     const body = { scan_interval: $("#s-int").value, offline_after: $("#s-off").value, speedtest_hours: $("#s-sth").value,
-      upstream_dns: $("#s-dns").value, telegram_token: $("#s-tgt").value.trim(), telegram_chat: $("#s-tgc").value.trim(),
-      ntfy_url: $("#s-ntfy").value.trim(), alert_speed_below: $("#s-slow").value || "0",
+      upstream_dns: $("#s-dns").value, telegram_token: secretValue("s-tgt"), telegram_chat: $("#s-tgc").value.trim(),
+      ntfy_url: secretValue("s-ntfy"), alert_speed_below: $("#s-slow").value || "0",
       data_cap_gb: $("#s-cap").value || "0", billing_day: $("#s-bill").value || "1", upnp_location: $("#s-upnp").value.trim(),
       router_user: $("#s-ruser").value.trim(), router_password: $("#s-rpass").value, router_host: $("#s-rhost").value.trim(),
       router_poll_minutes: $("#s-rpoll").value || "5" };
@@ -1003,6 +1003,9 @@ async function renderSettings() {
     } catch (e) { toast(e.message); }
   };
   renderDhcpPanel();
+  // Saved secrets are not shown. Empty field = keep it; "remove" = clear it.
+  clearedSecrets.clear();
+  $$("[data-clear]").forEach(b => b.onclick = () => { clearedSecrets.add(b.dataset.clear); $("#" + b.dataset.clear).placeholder = "will be removed when you save"; b.remove(); });
   $("#s-rtest").onclick = async () => {
     const out = $("#s-rout");
     out.innerHTML = `<div class="alert">Logging in to the router… (takes up to 30 seconds)</div>`;
@@ -1023,6 +1026,13 @@ async function renderSettings() {
   };
   $("#install").onclick = async () => { if (window._installPrompt) { window._installPrompt.prompt(); window._installPrompt = null; } };
   if ($("#logout")) $("#logout").onclick = async () => { await api("/logout", { method: "POST" }); location.reload(); };
+}
+
+// Saved secrets (tokens, links) are never shown. Empty field = keep; "remove" = clear.
+const clearedSecrets = new Set();
+function secretValue(id) {
+  const v = $("#" + id).value.trim();
+  return v || (clearedSecrets.has(id) ? "" : "__keep__");
 }
 
 // ------------------------------------------------------------ dhcp panel

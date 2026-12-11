@@ -11,9 +11,10 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
 
 from . import db, notify, scanner
+from .errors import describe
 
 log = logging.getLogger("netwatch.usage")
 
@@ -219,18 +220,18 @@ def loop():
                         zte_wait_until = now + 1800
                     else:
                         method = f"zte_{m}"
-                except zte.LockedError as e:
-                    STATE.update(status="error", method="", error=str(e))
+                except zte.LockedError:
+                    STATE.update(status="error", method="", error=zte.MESSAGES["locked"])
                     zte_wait_until = now + 900
                 except zte.LoginError as e:
-                    STATE.update(status="error", method="", error=str(e))
-                    if "refused" in str(e).lower():
+                    STATE.update(status="error", method="", error=zte.MESSAGES.get(e.code, "Router login failed."))
+                    if e.code == "refused":
                         zte_fail_creds = creds  # wrong password: stop until it's changed, to avoid a lockout
                     else:
                         zte_wait_until = now + 600
-                except Exception as e:
+                except Exception as e:  # keep the loop alive whatever happens
                     log.exception("router read failed")
-                    STATE.update(status="error", method="", error=f"Reading the router failed: {e}")
+                    STATE.update(status="error", method="", error=f"Reading the router failed: {describe(e)}.")
                     zte_wait_until = now + 600
             else:
                 interval = max(5, int(zte_wait_until - now)) if zte_wait_until > now else interval

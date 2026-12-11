@@ -15,8 +15,8 @@ def default_route():
                 if parts[1] == "00000000" and int(parts[3], 16) & 2:
                     gw = socket.inet_ntoa(struct.pack("<L", int(parts[2], 16)))
                     return parts[0], gw
-    except Exception:
-        pass
+    except (OSError, ValueError, IndexError):
+        pass  # no readable routing table: fall back to settings
     return None, None
 
 
@@ -32,8 +32,8 @@ def _ioctl_cidr(iface):
 def iface_cidr(iface):
     try:
         return _ioctl_cidr(iface)
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        pass  # 'ip' tool missing or failed: caller falls back
     try:
         out = subprocess.run(["ip", "-o", "-4", "addr", "show", "dev", iface],
                              capture_output=True, text=True, timeout=5).stdout
@@ -41,8 +41,8 @@ def iface_cidr(iface):
             parts = line.split()
             if "inet" in parts:
                 return parts[parts.index("inet") + 1]
-    except Exception:
-        pass
+    except OSError:
+        pass  # interface without a MAC address file
     return None
 
 

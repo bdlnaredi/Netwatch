@@ -1,7 +1,6 @@
 """NetWatch web app and API."""
 import hashlib
 import hmac
-import ipaddress
 import re
 import json
 import logging
@@ -16,10 +15,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import blocker, catalog, db, dhcp, export, health, notify, scanner, usage
+from .errors import describe
+
+log = logging.getLogger("netwatch.web")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DEMO = os.environ.get("DEMO") == "1"
@@ -27,24 +29,49 @@ DEMO = os.environ.get("DEMO") == "1"
 app = FastAPI(title="NetWatch", docs_url=None, redoc_url=None)
 
 
-def _secret():
-    s = db.get_setting("session_secret")
-    if not s:
-        s = secrets.token_hex(32)
-        db.set_setting("session_secret", s)
-    return s
+SESSION_DAYS = 30
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$")
 
 
-def _token():
-    return hmac.new(_secret().encode(), ADMIN_PASSWORD.encode(), hashlib.sha256).hexdigest()
+def _token_id(token):
+    """Sessions are stored by a hash of their random token, never the token itself."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _password_fingerprint():
+    """Slow, salted fingerprint of the admin password, used only to notice when it changes."""
+    salt = db.get_setting("admin_pw_salt")
+    if not salt:
+        salt = secrets.token_hex(16)
+        db.set_setting("admin_pw_salt", salt)
+    return hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def _sessions_init():
+    db.x("CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, created REAL)")
+    db.x("DELETE FROM settings WHERE key='session_secret'")  # old password-derived scheme
+    if not ADMIN_PASSWORD:
+        return
+    fp = _password_fingerprint()
+    if db.get_setting("admin_pw_fingerprint") != fp:
+        db.x("DELETE FROM admin_sessions")  # password changed: everyone logs in again
+        db.set_setting("admin_pw_fingerprint", fp)
+
+
+def _valid_session(request: Request):
+    token = request.cookies.get("nw_session", "")
+    if not token or len(token) > 200:
+        return False
+    row = db.q1("SELECT created FROM admin_sessions WHERE id=?", (_token_id(token),))
+    return bool(row) and time.time() - row["created"] < SESSION_DAYS * 86400
 
 
 @app.middleware("http")
 async def auth(request: Request, call_next):
     path = request.url.path
-    if ADMIN_PASSWORD and path.startswith("/api/") and path not in ("/api/login", "/api/me"):
-        if not hmac.compare_digest(request.cookies.get("nw_session", ""), _token()):
-            return JSONResponse({"detail": "Please log in"}, status_code=401)
+    if ADMIN_PASSWORD and path.startswith("/api/") and path not in ("/api/login", "/api/me") \
+            and not _valid_session(request):
+        return JSONResponse({"detail": "Please log in"}, status_code=401)
     return await call_next(request)
 
 
@@ -53,17 +80,24 @@ class Login(BaseModel):
 
 
 @app.post("/api/login")
-def login(body: Login, response: Response):
-    if not ADMIN_PASSWORD or hmac.compare_digest(body.password, ADMIN_PASSWORD):
-        response.set_cookie("nw_session", _token() if ADMIN_PASSWORD else "", httponly=True,
-                            samesite="lax", max_age=30 * 86400)
-        return {"ok": True}
-    time.sleep(1)
-    raise HTTPException(401, "Wrong password")
+def login(body: Login, request: Request, response: Response):
+    if ADMIN_PASSWORD and not hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode()):
+        time.sleep(1)  # slow down guessing
+        raise HTTPException(401, "Wrong password")
+    if ADMIN_PASSWORD:
+        token = secrets.token_urlsafe(32)
+        db.x("INSERT INTO admin_sessions(id, created) VALUES(?,?)", (_token_id(token), time.time()))
+        db.x("DELETE FROM admin_sessions WHERE created < ?", (time.time() - SESSION_DAYS * 86400,))
+        response.set_cookie("nw_session", token, httponly=True, samesite="strict", max_age=SESSION_DAYS * 86400,
+                            secure=request.url.scheme == "https")
+    return {"ok": True}
 
 
 @app.post("/api/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    token = request.cookies.get("nw_session", "")
+    if token:
+        db.x("DELETE FROM admin_sessions WHERE id=?", (_token_id(token),))
     response.delete_cookie("nw_session")
     return {"ok": True}
 
@@ -71,8 +105,7 @@ def logout(response: Response):
 @app.get("/api/me")
 def me(request: Request):
     needs = bool(ADMIN_PASSWORD)
-    ok = not needs or hmac.compare_digest(request.cookies.get("nw_session", ""), _token())
-    return {"logged_in": ok, "password_required": needs}
+    return {"logged_in": not needs or _valid_session(request), "password_required": needs}
 
 
 # ------------------------------------------------------------------ status
@@ -242,8 +275,9 @@ def pause_device(mac: str, body: PauseIn):
 def wake_device(mac: str):
     try:
         scanner.wake(mac.lower())
-    except Exception as e:
-        raise HTTPException(400, f"Could not send: {e}")
+    except (OSError, ValueError):
+        log.exception("wake-on-lan failed")
+        raise HTTPException(400, "Could not send the wake-up signal. Check the device's MAC address.") from None
     return {"ok": True}
 
 
@@ -511,7 +545,7 @@ def delete_list(lid: int):
     try:
         os.remove(os.path.join(blocker.LIST_DIR, f"{lid}.txt"))
     except FileNotFoundError:
-        pass
+        pass  # list file was never downloaded
     blocker.BLOCKER.reload()
     return {"ok": True}
 
@@ -532,8 +566,9 @@ SETTING_KEYS = {"upstream_dns", "scan_interval", "offline_after", "dns_enabled",
 
 @app.get("/api/settings")
 def get_settings():
-    out = {k: db.get_setting(k) for k in SETTING_KEYS}
-    out["router_password_set"] = bool(out.pop("router_password"))
+    out = {k: db.get_setting(k) for k in SETTING_KEYS - db.SECRET_KEYS}
+    for k in db.SECRET_KEYS:
+        out[f"{k}_set"] = bool(db.get_setting(k))  # secrets are never sent back to the browser
     return out
 
 
@@ -543,8 +578,12 @@ def put_settings(body: dict):
         if k not in SETTING_KEYS:
             continue
         v = str(v).strip()
+        if k in db.SECRET_KEYS and v == "__keep__":
+            continue  # unchanged secret
         if k == "router_password" and not v:
             continue  # empty = keep the saved password
+        if k == "router_host" and v and not HOST_RE.match(v):
+            raise HTTPException(400, "Router address must be just an IP or name, like 192.168.0.1")
         if k == "router_poll_minutes" and not (v.isdigit() and 1 <= int(v) <= 60):
             raise HTTPException(400, "Router check interval must be 1–60 minutes")
         if k == "scan_interval" and not (v.isdigit() and 15 <= int(v) <= 3600):
@@ -556,7 +595,7 @@ def put_settings(body: dict):
                 if not 0 <= float(v or 0) <= 10000:
                     raise ValueError
             except ValueError:
-                raise HTTPException(400, "Enter a number")
+                raise HTTPException(400, "Enter a number") from None
         if k == "billing_day" and not (v.isdigit() and 1 <= int(v) <= 28):
             raise HTTPException(400, "Billing day must be between 1 and 28")
         if k == "data_cap_gb":
@@ -564,7 +603,7 @@ def put_settings(body: dict):
                 if float(v or 0) < 0:
                     raise ValueError
             except ValueError:
-                raise HTTPException(400, "Data limit must be a number of GB (0 = no limit)")
+                raise HTTPException(400, "Data limit must be a number of GB (0 = no limit)") from None
         if k == "upnp_location" and v and not v.startswith("http://"):
             raise HTTPException(400, "The UPnP address must start with http://")
         if k == "ntfy_url" and v and not v.startswith(("http://", "https://")):
@@ -618,8 +657,9 @@ def put_dhcp(body: DhcpIn):
         if others is None:
             try:
                 others = dhcp.check_now()
-            except Exception as e:
-                raise HTTPException(400, f"Couldn't check for other DHCP servers: {e}")
+            except Exception:
+                log.exception("DHCP check failed")
+                raise HTTPException(400, "Couldn't check for other DHCP servers (details in the container log).") from None
         if others:
             raise HTTPException(409, "Another DHCP server is still on: " + ", ".join(o["server"] for o in others)
                                 + ". Turn off DHCP on your router first.")
@@ -637,8 +677,9 @@ def put_dhcp(body: DhcpIn):
 def dhcp_check():
     try:
         return {"servers": dhcp.check_now()}
-    except Exception as e:
-        raise HTTPException(400, f"Check failed: {e}")
+    except Exception:
+        log.exception("DHCP check failed")
+        raise HTTPException(400, "The check failed (details in the container log).") from None
 
 
 @app.post("/api/notify/test")
@@ -727,6 +768,8 @@ def router_test(body: RouterTest):
     host = (body.host or db.get_setting("router_host") or scanner.STATE.get("net", {}).get("gateway") or "").strip()
     if not (user and pw and host):
         raise HTTPException(400, "Enter the router username and password first")
+    if not HOST_RE.match(host):
+        raise HTTPException(400, "Router address must be just an IP or name, like 192.168.0.1")
     report = {"router": host}
     try:
         method, counters = zte.read(host, user, pw, report)
@@ -735,12 +778,11 @@ def router_test(body: RouterTest):
                             "none": "Logged in, but found no byte counters."}[method]
         report["ok"] = method != "none"
         report["counters"] = sorted(k.split("|", 1)[-1] for k in counters)
-    except zte.LockedError as e:
-        report.update(ok=False, result=str(e))
     except zte.LoginError as e:
-        report.update(ok=False, result=str(e))
+        report.update(ok=False, result=zte.MESSAGES.get(e.code, "Router login failed."))
     except Exception as e:
-        report.update(ok=False, result=f"Error: {e}")
+        log.exception("router test failed")
+        report.update(ok=False, result=f"Reading the router failed: {describe(e)}.")
     return report
 
 
@@ -816,6 +858,8 @@ async def no_stale_static(request: Request, call_next):
 @app.on_event("startup")
 def startup():
     db.conn()
+    db.encrypt_old_secrets()
+    _sessions_init()
     if DEMO:
         from . import demo
         demo.seed()

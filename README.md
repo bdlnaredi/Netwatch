@@ -113,3 +113,14 @@ DEMO=1 DATA_DIR=./data python run.py   # fake devices, no network access needed
 ```
 
 The Docker image is built by GitHub Actions and published to `ghcr.io/bdlnaredi/netwatch` on every push to `main` and on `v*` tags.
+
+## Security notes
+
+- The dashboard login uses a random session code (30 days), not anything derived from your password. Changing `ADMIN_PASSWORD` logs everyone out.
+- The router password, Telegram token and ntfy link are stored **encrypted** in `/data` (key in `/data/.secret.key`) and are never sent back to the browser.
+- Error messages shown in the dashboard are fixed, friendly texts; full details only go to the container log.
+
+Some GitHub code-scanning alerts are expected for what NetWatch does and can be dismissed as **"Won't fix"**:
+- *Use of a broken or weak hashing algorithm on sensitive data* in `app/zte.py`: the ZTE router's own login requires SHA-256(password + one-time token). NetWatch doesn't store passwords this way.
+- *Server-side request forgery* for block-list links, the router address and the ntfy link: downloading from addresses the admin enters is the feature itself (only logged-in admins can set them).
+- *Failure to use secure cookies*: the cookie is marked Secure automatically when you open NetWatch over https; on plain http inside your home network a Secure cookie wouldn't work.

@@ -11,6 +11,7 @@ import time
 import urllib.request
 
 from . import db, scanner
+from .errors import describe
 
 log = logging.getLogger("netwatch.blocker")
 
@@ -236,7 +237,7 @@ class Blocker:
         with self.lock:
             lists = self.lists
         found = {}
-        for devices, domains, lname, lid in lists:
+        for _devices, domains, lname, _lid in lists:
             for d in domains:
                 if q in d:
                     found.setdefault(d, []).append(lname)
@@ -291,8 +292,8 @@ def update_list(lst):
         with open(os.path.join(LIST_DIR, f"{lst['id']}.txt"), "w") as f:
             f.write("\n".join(sorted(domains)))
         db.x("UPDATE lists SET count=?, last_update=?, error='' WHERE id=?", (len(domains), time.time(), lst["id"]))
-    except Exception as e:
-        db.x("UPDATE lists SET error=? WHERE id=?", (str(e)[:200], lst["id"]))
+    except Exception as e:  # any download/parse problem is shown on the list, the rest keep working
+        db.x("UPDATE lists SET error=? WHERE id=?", ("Download failed: " + describe(e), lst["id"]))
 
 
 def refresh_lists(force=False):
@@ -343,8 +344,7 @@ class Resolver:
     def upstreams(self, qname):
         name = qname.lower().rstrip(".")
         router = scanner.STATE.get("net", {}).get("gateway")
-        if router and ("." not in name or name.endswith(".lan") or name.endswith(".local")
-                       or name.endswith(PRIVATE_PTR) or name.endswith(".home")):
+        if router and ("." not in name or name.endswith((".lan", ".local", ".home", *PRIVATE_PTR))):
             return [router]
         ups = [u.strip() for u in (db.get_setting("upstream_dns") or "1.1.1.1").split(",") if u.strip()]
         return ups or ["1.1.1.1"]
@@ -447,7 +447,8 @@ def start_dns():
             STATE.update(dns_running=True, dns_error="", bind=f"{bind}:{port}")
             log.info("DNS blocker listening on %s:%s", bind, port)
         except OSError as e:
-            STATE.update(dns_running=False, dns_error=f"Could not use port {port} on {bind}: {e}. "
+            log.error("DNS bind failed: %s", e)
+            STATE.update(dns_running=False, dns_error=f"Could not use port {port} on {bind}. "
                                                        "Another DNS app (Pi-hole, AdGuard) may be using it.")
             log.error(STATE["dns_error"])
 
