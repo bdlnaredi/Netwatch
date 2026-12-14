@@ -13,6 +13,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -38,3 +41,35 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # ---- Docker Hub: runs only once the DOCKERHUB_TOKEN secret has been added to this repository ----
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - name: Copy the image to Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        env:
+          SRC_TAGS: "${{ steps.meta.outputs.tags }}"
+        run: |
+          for src in $SRC_TAGS; do
+            tag="${src##*:}"
+            # commit-hash tags stay on ghcr.io only, so the Docker Hub tag list stays short
+            if [[ "$tag" =~ ^(sha-)?[0-9a-f]{7,40}$ ]]; then continue; fi
+            dst="docker.io/${DOCKERHUB_USERNAME}/netwatch:${tag}"
+            echo "Copying $src -> $dst"
+            docker buildx imagetools create -t "$dst" "$src"
+          done
+      - name: Update the Docker Hub page
+        if: env.DOCKERHUB_TOKEN != ''
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_USERNAME }}/netwatch
+          short-description: "See every device on your home network, how long it is online, and block websites"
+          readme-filepath: ./README.md
+          enable-url-completion: true
